@@ -465,3 +465,42 @@ tests:
     extra_args:
       - DTC_OVERLAY_FILE="boards/${BOARD}_${NORMALIZED_BOARD_QUALIFIERS}_sci_b_spi.overlay"
       - CONF_FILE="prj.conf" # to exclude "boards/${BOARD}_${NORMALIZED_BOARD_QUALIFIERS}.overlay"
+  drivers.spi.loopback.bee.async_irq:
+    platform_allow:
+      - rtl87x2j_evb/rtl8762jth
+      - rtl87x2g_evb_a/rtl8762gku
+      - rtl8752h_evb/rtl8752hjl
+    extra_configs:
+      - CONFIG_SPI_BEE_DMA=n
+  drivers.spi.loopback.bee.async_polling:
+    platform_allow:
+      - rtl87x2j_evb/rtl8762jth
+      - rtl87x2g_evb_a/rtl8762gku
+      - rtl8752h_evb/rtl8752hjl
+    extra_configs:
+      - CONFIG_SPI_BEE_DMA=n
+      - CONFIG_SPI_BEE_INTERRUPT=n
+  drivers.spi.loopback.bee.sync_dma:
+    platform_allow:
+      - rtl87x2j_evb/rtl8762jth
+      - rtl87x2g_evb_a/rtl8762gku
+      - rtl8752h_evb/rtl8752hjl
+    extra_configs:
+      - CONFIG_SPI_ASYNC=n
+  drivers.spi.loopback.bee.sync_irq:
+    platform_allow:
+      - rtl87x2j_evb/rtl8762jth
+      - rtl87x2g_evb_a/rtl8762gku
+      - rtl8752h_evb/rtl8752hjl
+    extra_configs:
+      - CONFIG_SPI_ASYNC=n
+      - CONFIG_SPI_BEE_DMA=n
+      - CONFIG_SPI_BEE_INTERRUPT=y
+  drivers.spi.loopback.bee.sync_polling:
+    platform_allow:
+      - rtl87x2j_evb/rtl8762jth
+      - rtl87x2g_evb_a/rtl8762gku
+      - rtl8752h_evb/rtl8752hjl
+    extra_configs:
+      - CONFIG_SPI_ASYNC=n
+      - CONFIG_SPI_BEE_DMA=n
