@@ -729,6 +729,30 @@ static int spi_bee_configure(const struct device *dev, const struct spi_config *
 	return 0;
 }
 
+#ifdef CONFIG_SPI_BEE_INTERRUPT
+/* Kick off a transfer that completes from the DMA callbacks or the ISR. */
+static int spi_bee_start_transfer(const struct device *dev)
+{
+	const struct spi_bee_config *config = dev->config;
+	SPI_TypeDef *spi = (SPI_TypeDef *)config->reg;
+
+#if defined(CONFIG_SPI_BEE_DMA)
+	struct spi_bee_data *data = dev->data;
+
+	if (data->dma_rx.dma_dev && data->dma_tx.dma_dev) {
+		data->dma_rx.counter = 0;
+		data->dma_tx.counter = 0;
+
+		return spi_bee_start_dma_transceive(dev);
+	}
+#endif /* CONFIG_SPI_BEE_DMA */
+
+	SPI_INTConfig(spi, SPI_INT_TXE | SPI_INT_RXF, ENABLE);
+
+	return 0;
+}
+#endif /* CONFIG_SPI_BEE_INTERRUPT */
+
 static int spi_bee_transceive_impl(const struct device *dev, const struct spi_config *spi_cfg,
 				   const struct spi_buf_set *tx_bufs,
 				   const struct spi_buf_set *rx_bufs, bool asynchronous,
@@ -759,78 +783,42 @@ static int spi_bee_transceive_impl(const struct device *dev, const struct spi_co
 		spi_context_cs_control(&data->ctx, true);
 	}
 
-	if (!asynchronous) {
-#if !defined(CONFIG_SPI_ASYNC)
-		do {
-			ret = spi_bee_frame_exchange(dev);
-			if (ret < 0) {
-				break;
-			}
-		} while (spi_bee_transfer_ongoing(dev));
+#ifndef CONFIG_SPI_BEE_INTERRUPT
+	do {
+		ret = spi_bee_frame_exchange(dev);
+		if (ret < 0) {
+			break;
+		}
+	} while (spi_bee_transfer_ongoing(dev));
 
+	if (!config->is_slave) {
+		spi_context_cs_control(&data->ctx, false);
+	}
+
+	SPI_Cmd(spi, DISABLE);
+
+#ifdef CONFIG_SPI_ASYNC
+	if (asynchronous) {
+		/* The transfer is already done, report it through the callback */
+		spi_context_complete(&data->ctx, dev, ret);
+	}
+#endif
+
+	spi_context_release(&data->ctx, ret);
+	return asynchronous ? 0 : ret;
+#else
+	ret = spi_bee_start_transfer(dev);
+	if (ret < 0) {
 		if (!config->is_slave) {
 			spi_context_cs_control(&data->ctx, false);
 		}
-
 		SPI_Cmd(spi, DISABLE);
-
 		spi_context_release(&data->ctx, ret);
 		return ret;
-
-#else
-#if defined(CONFIG_SPI_BEE_DMA)
-		if (data->dma_rx.dma_dev && data->dma_tx.dma_dev) {
-			data->dma_rx.counter = 0;
-			data->dma_tx.counter = 0;
-
-			ret = spi_bee_start_dma_transceive(dev);
-			if (ret < 0) {
-				if (!config->is_slave) {
-					spi_context_cs_control(&data->ctx, false);
-				}
-				SPI_Cmd(spi, DISABLE);
-				spi_context_release(&data->ctx, ret);
-				return ret;
-			}
-		} else {
-			SPI_INTConfig(spi, SPI_INT_TXE | SPI_INT_RXF, ENABLE);
-		}
-#else
-		{
-			SPI_INTConfig(spi, SPI_INT_TXE | SPI_INT_RXF, ENABLE);
-		}
-#endif /* CONFIG_SPI_BEE_DMA */
-
-		ret = spi_context_wait_for_completion(&data->ctx);
-		return ret;
-#endif /* CONFIG_SPI_ASYNC */
 	}
 
-#if defined(CONFIG_SPI_BEE_DMA)
-	if (data->dma_rx.dma_dev && data->dma_tx.dma_dev) {
-		data->dma_rx.counter = 0;
-		data->dma_tx.counter = 0;
-
-		ret = spi_bee_start_dma_transceive(dev);
-		if (ret < 0) {
-			if (!config->is_slave) {
-				spi_context_cs_control(&data->ctx, false);
-			}
-			SPI_Cmd(spi, DISABLE);
-			spi_context_release(&data->ctx, ret);
-			return ret;
-		}
-
-	} else {
-		SPI_INTConfig(spi, SPI_INT_TXE | SPI_INT_RXF, ENABLE);
-	}
-#else
-	{
-		SPI_INTConfig(spi, SPI_INT_TXE | SPI_INT_RXF, ENABLE);
-	}
-#endif /* CONFIG_SPI_BEE_DMA */
-
-	return 0;
+	return asynchronous ? 0 : spi_context_wait_for_completion(&data->ctx);
+#endif /* CONFIG_SPI_BEE_INTERRUPT */
 }
 
 static int spi_bee_transceive(const struct device *dev, const struct spi_config *spi_cfg,
