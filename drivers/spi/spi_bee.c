@@ -131,22 +131,12 @@ static bool spi_bee_tx_fifo_not_full(const struct spi_bee_config *cfg)
 	return SPI_GetTxFIFOLen((SPI_TypeDef *)cfg->reg) < spi_bee_tx_fifo_size(cfg);
 }
 
-static bool spi_bee_rx_fifo_not_full(const struct spi_bee_config *cfg)
+static uint32_t spi_bee_rx_fifo_size(const struct spi_bee_config *cfg)
 {
 #if defined(CONFIG_SOC_SERIES_RTL87X2G) || defined(CONFIG_SOC_SERIES_RTL87X2J)
-	return (SPI_GetRxFIFOLen((SPI_TypeDef *)cfg->reg) +
-			SPI_GetTxFIFOLen((SPI_TypeDef *)cfg->reg) <
-		(cfg->is_slave ? SPI0_SLAVE_RX_FIFO_SIZE : SPI_RX_FIFO_SIZE));
+	return cfg->is_slave ? SPI0_SLAVE_RX_FIFO_SIZE : SPI_RX_FIFO_SIZE;
 #elif defined(CONFIG_SOC_SERIES_RTL8752H)
-	if ((SPI_TypeDef *)cfg->reg == SPI1) {
-		return (SPI_GetRxFIFOLen((SPI_TypeDef *)cfg->reg) +
-				SPI_GetTxFIFOLen((SPI_TypeDef *)cfg->reg) <
-			16);
-	} else {
-		return (SPI_GetRxFIFOLen((SPI_TypeDef *)cfg->reg) +
-				SPI_GetTxFIFOLen((SPI_TypeDef *)cfg->reg) <
-			64);
-	}
+	return (SPI_TypeDef *)cfg->reg == SPI1 ? 16 : 64;
 #endif
 }
 
@@ -248,11 +238,13 @@ static int spi_bee_frame_exchange(const struct device *dev)
 	}
 
 	/*
-	 * Count the frames instead of comparing with the FIFO levels, the frame
-	 * in the shift register is in neither FIFO.
+	 * Keep the frames written but not read yet within the RX FIFO depth so
+	 * that it cannot overflow however late the next read is. Count the
+	 * frames instead of comparing with the FIFO levels, the frame in the
+	 * shift register is in neither FIFO.
 	 */
 	while (data->frames_left && spi_bee_tx_fifo_not_full(dev_config) &&
-	       spi_bee_rx_fifo_not_full(dev_config)) {
+	       data->rx_frames_left < data->frames_left + spi_bee_rx_fifo_size(dev_config)) {
 		if (ctx->tx_len) {
 			spi_bee_tx(data, spi, dfs);
 		} else {
