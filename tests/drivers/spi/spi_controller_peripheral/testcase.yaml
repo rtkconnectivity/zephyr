@@ -51,6 +51,68 @@ tests:
     integration_platforms:
       - nrf52840dk/nrf52840
 
+  drivers.spi.bee.irq:
+    extra_configs:
+      - CONFIG_TESTED_SPI_MODE=1
+      - CONFIG_SPI_BEE_DMA=n
+    extra_args: EXTRA_DTC_OVERLAY_FILE="500khz.overlay"
+    platform_exclude:
+      - nrf52840dk/nrf52840
+      - nrf5340dk/nrf5340/cpuapp
+      - nrf54h20dk/nrf54h20/cpuapp
+      - nrf54h20dk/nrf54h20/cpurad
+      - nrf54h20dk/nrf54h20/cpuppr
+      - nrf54l15dk/nrf54l15/cpuapp
+      - nrf54l15dk/nrf54l15/cpuapp/ns
+      - nrf54lm20dk/nrf54lm20a/cpuapp
+      - nrf54lm20dk/nrf54lm20b/cpuapp
+      - nrf7120dk/nrf7120/cpuapp
+      - ophelia4ev/nrf54l15/cpuapp
+
+  # RTL8752H has only 3 DMA channels, so its board overlay leaves both
+  # instances on interrupts and the DMA side is added here
+  drivers.spi.bee.controller_dma:
+    extra_configs:
+      - CONFIG_TESTED_SPI_MODE=1
+      - platform:rtl8752h_evb/rtl8752hjl:CONFIG_SPI_BEE_DMA=y
+    extra_args:
+      - platform:rtl87x2j_evb/rtl8762jth:EXTRA_DTC_OVERLAY_FILE="500khz.overlay;boards/spi_bee_controller_dma_87x2x.overlay"
+      - platform:rtl87x2g_evb_a/rtl8762gku:EXTRA_DTC_OVERLAY_FILE="500khz.overlay;boards/spi_bee_controller_dma_87x2x.overlay"
+      - platform:rtl8752h_evb/rtl8752hjl:EXTRA_DTC_OVERLAY_FILE="500khz.overlay;boards/spi_bee_controller_dma_8752h.overlay"
+    platform_exclude:
+      - nrf52840dk/nrf52840
+      - nrf5340dk/nrf5340/cpuapp
+      - nrf54h20dk/nrf54h20/cpuapp
+      - nrf54h20dk/nrf54h20/cpurad
+      - nrf54h20dk/nrf54h20/cpuppr
+      - nrf54l15dk/nrf54l15/cpuapp
+      - nrf54l15dk/nrf54l15/cpuapp/ns
+      - nrf54lm20dk/nrf54lm20a/cpuapp
+      - nrf54lm20dk/nrf54lm20b/cpuapp
+      - nrf7120dk/nrf7120/cpuapp
+      - ophelia4ev/nrf54l15/cpuapp
+
+  drivers.spi.bee.peripheral_dma:
+    extra_configs:
+      - CONFIG_TESTED_SPI_MODE=1
+      - platform:rtl8752h_evb/rtl8752hjl:CONFIG_SPI_BEE_DMA=y
+    extra_args:
+      - platform:rtl87x2j_evb/rtl8762jth:EXTRA_DTC_OVERLAY_FILE="500khz.overlay;boards/spi_bee_peripheral_dma_87x2x.overlay"
+      - platform:rtl87x2g_evb_a/rtl8762gku:EXTRA_DTC_OVERLAY_FILE="500khz.overlay;boards/spi_bee_peripheral_dma_87x2x.overlay"
+      - platform:rtl8752h_evb/rtl8752hjl:EXTRA_DTC_OVERLAY_FILE="500khz.overlay;boards/spi_bee_peripheral_dma_8752h.overlay"
+    platform_exclude:
+      - nrf52840dk/nrf52840
+      - nrf5340dk/nrf5340/cpuapp
+      - nrf54h20dk/nrf54h20/cpuapp
+      - nrf54h20dk/nrf54h20/cpurad
+      - nrf54h20dk/nrf54h20/cpuppr
+      - nrf54l15dk/nrf54l15/cpuapp
+      - nrf54l15dk/nrf54l15/cpuapp/ns
+      - nrf54lm20dk/nrf54lm20a/cpuapp
+      - nrf54lm20dk/nrf54lm20b/cpuapp
+      - nrf7120dk/nrf7120/cpuapp
+      - ophelia4ev/nrf54l15/cpuapp
+
   drivers.spi.spi_1M333333Hz:
     extra_configs:
       - CONFIG_TESTED_SPI_MODE=0

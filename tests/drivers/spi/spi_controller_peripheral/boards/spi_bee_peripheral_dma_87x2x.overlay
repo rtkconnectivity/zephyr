@@ -1,0 +1,13 @@
+/*
+ * Copyright (c) 2026, Realtek Semiconductor Corporation
+ *
+ * Realtek Bee RTL87X2J / RTL87X2G: peripheral (spi0_slave) on DMA,
+ * controller (spi1) on interrupts.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&spi1 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+};

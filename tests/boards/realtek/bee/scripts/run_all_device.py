@@ -61,7 +61,17 @@ TWISTER_SCENARIOS = [
     "drivers.can.api",
     "drivers.adc",
     "drivers.spi.loopback",
+    "drivers.spi.loopback.bee.async_irq",
+    "drivers.spi.loopback.bee.async_polling",
+    "drivers.spi.loopback.bee.sync_dma",
+    "drivers.spi.loopback.bee.sync_irq",
+    "drivers.spi.loopback.bee.sync_polling",
+    # Controller / peripheral: DMA / DMA (interrupts on RTL8752H), IRQ / IRQ,
+    # DMA / IRQ, IRQ / DMA
     "drivers.spi.spi_mode1",
+    "drivers.spi.bee.irq",
+    "drivers.spi.bee.controller_dma",
+    "drivers.spi.bee.peripheral_dma",
     "drivers.gpio.2pin",
     "drivers.i2c.target_api.single_role",
 ]
