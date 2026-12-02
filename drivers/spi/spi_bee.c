@@ -58,6 +58,9 @@ BUILD_ASSERT(
 #define BEE_SPI_CPOL_LOW   SPI_CPOL_Low
 #define BEE_SPI_CPHA_2EDGE SPI_CPHA_2Edge
 #define BEE_SPI_CPHA_1EDGE SPI_CPHA_1Edge
+#define BEE_SPI_DIR_FULL   SPI_Direction_FullDuplex
+#define BEE_SPI_DIR_TX     SPI_Direction_TxOnly
+#define BEE_SPI_DIR_RX     SPI_Direction_RxOnly
 #elif defined(CONFIG_SOC_SERIES_RTL8752H)
 #define BEE_SPI_RXDMAEN    SPI_RxDmaEn
 #define BEE_SPI_TXDMAEN    SPI_TxDmaEn
@@ -65,6 +68,9 @@ BUILD_ASSERT(
 #define BEE_SPI_CPOL_LOW   SPI_CPOL_Low
 #define BEE_SPI_CPHA_2EDGE SPI_CPHA_2Edge
 #define BEE_SPI_CPHA_1EDGE SPI_CPHA_1Edge
+#define BEE_SPI_DIR_FULL   SPI_Direction_FullDuplex
+#define BEE_SPI_DIR_TX     SPI_Direction_TxOnly
+#define BEE_SPI_DIR_RX     SPI_Direction_RxOnly
 #elif defined(CONFIG_SOC_SERIES_RTL87X2J)
 #define BEE_SPI_RXDMAEN    SPI_RxDMAEn
 #define BEE_SPI_TXDMAEN    SPI_TxDMAEn
@@ -72,6 +78,9 @@ BUILD_ASSERT(
 #define BEE_SPI_CPOL_LOW   SPI_CPOL_LOW
 #define BEE_SPI_CPHA_2EDGE SPI_CPHA_2EDGE
 #define BEE_SPI_CPHA_1EDGE SPI_CPHA_1EDGE
+#define BEE_SPI_DIR_FULL   SPI_DIRECTION_FULLDUPLEX
+#define BEE_SPI_DIR_TX     SPI_DIRECTION_TXONLY
+#define BEE_SPI_DIR_RX     SPI_DIRECTION_RXONLY
 
 #define SPI_RX_FIFO_ADDR(spi) ((uint32_t)(&(spi->SPI_DR[0])))
 #define SPI_TX_FIFO_ADDR(spi) ((uint32_t)(&(spi->SPI_DR[0])))
@@ -96,8 +105,10 @@ struct spi_dma_stream {
 struct spi_bee_data {
 	struct spi_context ctx;
 	uint32_t datasize;
+	/* Direction of the transfer in progress */
+	uint32_t direction;
 	/* Frames of the transfer not written to the TX FIFO yet */
-	size_t frames_left;
+	size_t tx_frames_left;
 	/* Frames of the transfer not read from the RX FIFO yet */
 	size_t rx_frames_left;
 	bool initialized;
@@ -145,6 +156,109 @@ static bool spi_bee_rx_fifo_empty(const struct spi_bee_config *cfg)
 	return SPI_GetRxFIFOLen((SPI_TypeDef *)cfg->reg) == 0;
 }
 
+#ifdef CONFIG_SPI_BEE_INTERRUPT
+static uint32_t spi_bee_irq_mask(uint32_t direction)
+{
+	switch (direction) {
+	case BEE_SPI_DIR_TX:
+		return SPI_INT_TXE;
+	case BEE_SPI_DIR_RX:
+		return SPI_INT_RXF;
+	default:
+		return SPI_INT_TXE | SPI_INT_RXF;
+	}
+}
+#endif
+
+static void spi_bee_hw_set_direction(SPI_TypeDef *spi, uint32_t direction)
+{
+#if defined(CONFIG_SOC_SERIES_RTL8752H)
+	spi->CTRLR0 = (spi->CTRLR0 & ~(0x3UL << 8)) | (direction << 8);
+#else
+	SPI_M_CTRL0_TypeDef ctrl0 = {.d32 = spi->SPI_M_S_CTRL0};
+
+	ctrl0.b.tmod = direction;
+	spi->SPI_M_S_CTRL0 = ctrl0.d32;
+#endif
+}
+
+static void spi_bee_hw_set_rx_frames(SPI_TypeDef *spi, size_t frames)
+{
+#if defined(CONFIG_SOC_SERIES_RTL8752H)
+	spi->CTRLR1 = (uint32_t)(frames - 1);
+#else
+	SPI_M_CTRL1_TypeDef ctrl1 = {.d32 = spi->SPI_M_CTRL1};
+
+	ctrl1.b.ndf = (uint16_t)(frames - 1);
+	spi->SPI_M_CTRL1 = ctrl1.d32;
+#endif
+}
+
+static void spi_bee_hw_set_tx_threshold(SPI_TypeDef *spi, uint32_t level)
+{
+#if defined(CONFIG_SOC_SERIES_RTL8752H)
+	spi->TXFTLR = level;
+#else
+	SPI_TXFTLR_TypeDef txf = {.d32 = spi->SPI_TXFTLR};
+
+	txf.b.tft = level;
+	spi->SPI_TXFTLR = txf.d32;
+#endif
+}
+
+/*
+ * Program the controller for the direction implied by the buffers of the
+ * transfer. A slave always stays in full duplex: it is clocked by the master
+ * and detects the end of a transfer from the received frames. The controller
+ * is left disabled, the caller enables it once DMA and interrupts are armed.
+ */
+static int spi_bee_prepare_direction(const struct device *dev, uint32_t direction,
+				     size_t rx_frames)
+{
+	const struct spi_bee_config *config = dev->config;
+	SPI_TypeDef *spi = (SPI_TypeDef *)config->reg;
+
+	if (config->is_slave) {
+		return 0;
+	}
+
+	if (direction == BEE_SPI_DIR_RX && rx_frames == 0) {
+		return -EINVAL;
+	}
+
+	SPI_Cmd(spi, DISABLE);
+	spi_bee_hw_set_direction(spi, direction);
+
+	if (direction == BEE_SPI_DIR_RX) {
+		spi_bee_hw_set_rx_frames(spi, rx_frames);
+	} else {
+		/*
+		 * Restore the refill threshold lowered by a previous TX-only
+		 * transfer to wake up on an empty FIFO.
+		 */
+		spi_bee_hw_set_tx_threshold(spi, spi_bee_tx_fifo_size(config) / 2);
+	}
+
+	return 0;
+}
+
+/*
+ * Enable the controller. In RX-only mode the controller only starts generating
+ * clocks after a write to the TX FIFO, the frame is discarded.
+ */
+static void spi_bee_enable(const struct device *dev)
+{
+	const struct spi_bee_config *config = dev->config;
+	struct spi_bee_data *data = dev->data;
+	SPI_TypeDef *spi = (SPI_TypeDef *)config->reg;
+
+	SPI_Cmd(spi, ENABLE);
+
+	if (!config->is_slave && data->direction == BEE_SPI_DIR_RX) {
+		SPI_SendData(spi, 0);
+	}
+}
+
 static bool spi_bee_context_ongoing(const struct device *dev)
 {
 	struct spi_bee_data *data = dev->data;
@@ -170,6 +284,14 @@ static bool spi_bee_transfer_ongoing(const struct device *dev)
 	 * while its TX FIFO underflowed leave the FIFO never empty.
 	 */
 	if (config->is_slave) {
+		return data->rx_frames_left != 0;
+	}
+
+	/*
+	 * In RX-only mode the controller generates the clocks on its own and
+	 * the transfer is over once all requested frames have been read.
+	 */
+	if (data->direction == BEE_SPI_DIR_RX) {
 		return data->rx_frames_left != 0;
 	}
 
@@ -243,18 +365,28 @@ static int spi_bee_frame_exchange(const struct device *dev)
 	 * frames instead of comparing with the FIFO levels, the frame in the
 	 * shift register is in neither FIFO.
 	 */
-	while (data->frames_left && spi_bee_tx_fifo_not_full(dev_config) &&
-	       data->rx_frames_left < data->frames_left + spi_bee_rx_fifo_size(dev_config)) {
+	while (data->tx_frames_left && spi_bee_tx_fifo_not_full(dev_config) &&
+	       (data->direction == BEE_SPI_DIR_TX ||
+		data->rx_frames_left < data->tx_frames_left + spi_bee_rx_fifo_size(dev_config))) {
 		if (ctx->tx_len) {
 			spi_bee_tx(data, spi, dfs);
 		} else {
 			SPI_SendData(spi, 0);
 		}
-		data->frames_left--;
+		data->tx_frames_left--;
 	}
 
-	if (!data->frames_left) {
-		SPI_INTConfig(spi, SPI_INT_TXE, DISABLE);
+	if (!data->tx_frames_left) {
+		if (data->direction == BEE_SPI_DIR_TX) {
+			/*
+			 * No RX interrupt will come to signal the end of the
+			 * transfer, so keep waking up until the FIFO is empty
+			 * and the last frame has been shifted out.
+			 */
+			spi_bee_hw_set_tx_threshold(spi, 0);
+		} else {
+			SPI_INTConfig(spi, SPI_INT_TXE, DISABLE);
+		}
 	}
 
 	return spi_bee_get_err(dev_config);
@@ -731,23 +863,25 @@ static int spi_bee_configure(const struct device *dev, const struct spi_config *
 
 #ifdef CONFIG_SPI_BEE_INTERRUPT
 /* Kick off a transfer that completes from the DMA callbacks or the ISR. */
-static int spi_bee_start_transfer(const struct device *dev)
+static int spi_bee_start_transfer(const struct device *dev, bool use_dma)
 {
+	struct spi_bee_data *data = dev->data;
 	const struct spi_bee_config *config = dev->config;
 	SPI_TypeDef *spi = (SPI_TypeDef *)config->reg;
 
 #if defined(CONFIG_SPI_BEE_DMA)
-	struct spi_bee_data *data = dev->data;
-
-	if (data->dma_rx.dma_dev && data->dma_tx.dma_dev) {
+	if (use_dma) {
 		data->dma_rx.counter = 0;
 		data->dma_tx.counter = 0;
 
 		return spi_bee_start_dma_transceive(dev);
 	}
+#else
+	ARG_UNUSED(use_dma);
 #endif /* CONFIG_SPI_BEE_DMA */
 
-	SPI_INTConfig(spi, SPI_INT_TXE | SPI_INT_RXF, ENABLE);
+	SPI_INTConfig(spi, spi_bee_irq_mask(data->direction), ENABLE);
+	spi_bee_enable(dev);
 
 	return 0;
 }
@@ -761,6 +895,9 @@ static int spi_bee_transceive_impl(const struct device *dev, const struct spi_co
 	struct spi_bee_data *data = dev->data;
 	const struct spi_bee_config *config = dev->config;
 	SPI_TypeDef *spi = (SPI_TypeDef *)config->reg;
+	uint8_t dfs;
+	size_t frames;
+	bool use_dma = false;
 	int ret;
 
 	spi_context_lock(&data->ctx, asynchronous, cb, userdata, spi_cfg);
@@ -770,20 +907,61 @@ static int spi_bee_transceive_impl(const struct device *dev, const struct spi_co
 		return ret;
 	}
 
-	SPI_Cmd(spi, ENABLE);
+	/* spi_bee_configure() sets datasize. */
+	dfs = SPI_DATASIZE_TO_BYTE(data->datasize);
+	spi_context_buffers_setup(&data->ctx, tx_bufs, rx_bufs, dfs);
 
-	spi_context_buffers_setup(&data->ctx, tx_bufs, rx_bufs,
-				  SPI_DATASIZE_TO_BYTE(data->datasize));
-	data->frames_left = MAX(spi_context_total_tx_len(&data->ctx),
-				spi_context_total_rx_len(&data->ctx)) /
-			    SPI_DATASIZE_TO_BYTE(data->datasize);
-	data->rx_frames_left = data->frames_left;
+	frames = MAX(spi_context_total_tx_len(&data->ctx),
+		     spi_context_total_rx_len(&data->ctx)) / dfs;
+
+	if (frames == 0) {
+		data->direction = BEE_SPI_DIR_FULL;
+	} else if (spi_context_total_tx_len(&data->ctx) == 0) {
+		data->direction = BEE_SPI_DIR_RX;
+	} else if (spi_context_total_rx_len(&data->ctx) == 0) {
+		data->direction = BEE_SPI_DIR_TX;
+	} else {
+		data->direction = BEE_SPI_DIR_FULL;
+	}
+
+	if (config->is_slave) {
+		/*
+		 * A slave is clocked by the master and detects the end of a
+		 * transfer from the received frames, so it stays full duplex.
+		 */
+		data->direction = BEE_SPI_DIR_FULL;
+	}
+
+#if defined(CONFIG_SPI_BEE_DMA)
+	use_dma = data->direction == BEE_SPI_DIR_FULL && data->dma_rx.dma_dev &&
+		  data->dma_tx.dma_dev;
+#endif
+
+	if (data->direction == BEE_SPI_DIR_RX && !use_dma && frames > 65536) {
+		LOG_ERR("RX-only transfer of %zu frames exceeds the controller limit", frames);
+		spi_context_release(&data->ctx, -EINVAL);
+		return -EINVAL;
+	}
+
+	data->tx_frames_left = data->direction == BEE_SPI_DIR_RX ? 0 : frames;
+	data->rx_frames_left = data->direction == BEE_SPI_DIR_TX ? 0 : frames;
 
 	if (!config->is_slave) {
 		spi_context_cs_control(&data->ctx, true);
 	}
 
+	ret = spi_bee_prepare_direction(dev, data->direction, use_dma ? 1 : frames);
+	if (ret < 0) {
+		if (!config->is_slave) {
+			spi_context_cs_control(&data->ctx, false);
+		}
+		spi_context_release(&data->ctx, ret);
+		return ret;
+	}
+
 #ifndef CONFIG_SPI_BEE_INTERRUPT
+	spi_bee_enable(dev);
+
 	do {
 		ret = spi_bee_frame_exchange(dev);
 		if (ret < 0) {
@@ -807,7 +985,7 @@ static int spi_bee_transceive_impl(const struct device *dev, const struct spi_co
 	spi_context_release(&data->ctx, ret);
 	return asynchronous ? 0 : ret;
 #else
-	ret = spi_bee_start_transfer(dev);
+	ret = spi_bee_start_transfer(dev, use_dma);
 	if (ret < 0) {
 		if (!config->is_slave) {
 			spi_context_cs_control(&data->ctx, false);
