@@ -95,7 +95,6 @@ struct spi_dma_stream {
 	struct dma_block_config blk_cfg;
 	const struct device *dma_dev;
 	void *dma_tmp_buf;
-	volatile size_t counter;
 	uint32_t dma_channel;
 	uint8_t src_addr_increment;
 	uint8_t dst_addr_increment;
@@ -402,15 +401,16 @@ static void spi_bee_complete(const struct device *dev, int status)
 	SPI_INTConfig(spi, SPI_INT_TXE | SPI_INT_RXF, DISABLE);
 
 #ifdef CONFIG_SPI_BEE_DMA
-	if (dev_data->dma_rx.dma_dev && dev_data->dma_tx.dma_dev) {
+	if (dev_data->dma_tx.dma_dev) {
 		dma_stop(dev_data->dma_tx.dma_dev, dev_data->dma_tx.dma_channel);
-		dma_stop(dev_data->dma_rx.dma_dev, dev_data->dma_rx.dma_channel);
-
 		if (dev_data->dma_tx.dma_tmp_buf) {
 			k_mem_slab_free(&spi_dma_slab, dev_data->dma_tx.dma_tmp_buf);
 			dev_data->dma_tx.dma_tmp_buf = NULL;
 		}
+	}
 
+	if (dev_data->dma_rx.dma_dev) {
+		dma_stop(dev_data->dma_rx.dma_dev, dev_data->dma_rx.dma_channel);
 		if (dev_data->dma_rx.dma_tmp_buf) {
 			k_mem_slab_free(&spi_dma_slab, dev_data->dma_rx.dma_tmp_buf);
 			dev_data->dma_rx.dma_tmp_buf = NULL;
@@ -464,7 +464,7 @@ static int spi_bee_dma_buf_alloc(struct spi_bee_data *data, size_t chunk_len)
 		data->dma_rx.dma_tmp_buf = NULL;
 	}
 
-	if (!(uintptr_t)data->ctx.rx_buf) {
+	if (!(uintptr_t)data->ctx.rx_buf && data->direction != BEE_SPI_DIR_TX) {
 		ret = k_mem_slab_alloc(&spi_dma_slab, &data->dma_rx.dma_tmp_buf, K_NO_WAIT);
 		if (ret < 0) {
 			LOG_ERR("spi rx dma slab alloc fail");
@@ -473,7 +473,7 @@ static int spi_bee_dma_buf_alloc(struct spi_bee_data *data, size_t chunk_len)
 		memset(data->dma_rx.dma_tmp_buf, 0, chunk_len);
 	}
 
-	if (!(uintptr_t)data->ctx.tx_buf) {
+	if (!(uintptr_t)data->ctx.tx_buf && data->direction != BEE_SPI_DIR_RX) {
 		ret = k_mem_slab_alloc(&spi_dma_slab, &data->dma_tx.dma_tmp_buf, K_NO_WAIT);
 		if (ret < 0) {
 			LOG_ERR("spi tx dma slab alloc fail");
@@ -600,7 +600,11 @@ static int spi_bee_start_dma_transceive(const struct device *dev)
 	struct dma_status status;
 	int ret = 0;
 	uint8_t dma_datasize = SPI_DATASIZE_TO_BYTE(data->datasize);
-	const size_t chunk_len = spi_context_max_continuous_chunk(&data->ctx) * dma_datasize;
+	const size_t chunk_frames = spi_context_max_continuous_chunk(&data->ctx);
+	const size_t chunk_len = chunk_frames * dma_datasize;
+	const bool rx_only = (data->direction == BEE_SPI_DIR_RX);
+	const bool tx_only = (data->direction == BEE_SPI_DIR_TX);
+	const bool full = (data->direction == BEE_SPI_DIR_FULL);
 
 	if (cfg->is_slave) {
 		return spi_bee_start_dma_slave(dev);
@@ -622,27 +626,39 @@ static int spi_bee_start_dma_transceive(const struct device *dev)
 		return ret;
 	}
 
-	SPI_Cmd(spi, DISABLE);
-	SPI_Cmd(spi, ENABLE);
+	if (rx_only) {
+		/* The controller clocks exactly one chunk per run. */
+		SPI_Cmd(spi, DISABLE);
+		spi_bee_hw_set_rx_frames(spi, chunk_frames);
+	}
 
-	dma_get_status(data->dma_rx.dma_dev, data->dma_rx.dma_channel, &status);
-	if (chunk_len != data->dma_rx.counter && !status.busy) {
-		data->dma_rx.blk_cfg.dest_address =
-			data->ctx.rx_buf ? (uint32_t)(uintptr_t)data->ctx.rx_buf
-					 : (uint32_t)(uintptr_t)data->dma_rx.dma_tmp_buf;
-		data->dma_rx.blk_cfg.block_size = chunk_len;
-		ret = dma_config(data->dma_rx.dma_dev, data->dma_rx.dma_channel,
-				 &data->dma_rx.dma_cfg);
-		if (ret < 0) {
-			goto error;
-		}
-		ret = dma_start(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
-		if (ret < 0) {
-			goto error;
+	/*
+	 * RX is armed before the controller is enabled, RX-only starts clocking
+	 * as soon as it is enabled. TX is armed after, the controller clears data
+	 * written to the TX FIFO while it is disabled.
+	 */
+	if (rx_only || full) {
+		dma_get_status(data->dma_rx.dma_dev, data->dma_rx.dma_channel, &status);
+		if (!status.busy) {
+			data->dma_rx.blk_cfg.dest_address =
+				data->ctx.rx_buf ? (uint32_t)(uintptr_t)data->ctx.rx_buf
+						 : (uint32_t)(uintptr_t)data->dma_rx.dma_tmp_buf;
+			data->dma_rx.blk_cfg.block_size = chunk_len;
+			ret = dma_config(data->dma_rx.dma_dev, data->dma_rx.dma_channel,
+					 &data->dma_rx.dma_cfg);
+			if (ret < 0) {
+				goto error;
+			}
+			ret = dma_start(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
+			if (ret < 0) {
+				goto error;
+			}
 		}
 	}
 
-	if (chunk_len != data->dma_tx.counter) {
+	spi_bee_enable(dev);
+
+	if (tx_only || full) {
 		data->dma_tx.blk_cfg.source_address =
 			data->ctx.tx_buf ? (uint32_t)(uintptr_t)data->ctx.tx_buf
 					 : (uint32_t)(uintptr_t)data->dma_tx.dma_tmp_buf;
@@ -662,8 +678,12 @@ static int spi_bee_start_dma_transceive(const struct device *dev)
 
 error:
 	if (ret < 0) {
-		dma_stop(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
-		dma_stop(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
+		if (rx_only || full) {
+			dma_stop(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
+		}
+		if (tx_only || full) {
+			dma_stop(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
+		}
 
 		if (data->dma_rx.dma_tmp_buf) {
 			k_mem_slab_free(&spi_dma_slab, data->dma_rx.dma_tmp_buf);
@@ -676,14 +696,6 @@ error:
 		}
 	}
 	return ret;
-}
-
-static bool spi_bee_chunk_transfer_finished(const struct device *dev)
-{
-	struct spi_bee_data *data = dev->data;
-	const size_t chunk_len = spi_context_max_continuous_chunk(&data->ctx);
-
-	return (MIN(data->dma_tx.counter, data->dma_rx.counter) >= chunk_len);
 }
 
 void spi_bee_dma_rx_cb(const struct device *dev, void *user_data, uint32_t channel, int status)
@@ -707,23 +719,12 @@ void spi_bee_dma_rx_cb(const struct device *dev, void *user_data, uint32_t chann
 		return;
 	}
 
-	data->dma_tx.counter += chunk_len;
-	data->dma_rx.counter += chunk_len;
-
-	if (spi_bee_chunk_transfer_finished(spi_dev)) {
-		spi_context_update_tx(&data->ctx, dfs, MIN(data->ctx.tx_len, chunk_len));
-		spi_context_update_rx(&data->ctx, dfs, MIN(data->ctx.rx_len, chunk_len));
-		if (spi_bee_context_ongoing(spi_dev)) {
-			/* Next chunk is available, reset the count and
-			 * continue processing
-			 */
-			data->dma_tx.counter = 0;
-			data->dma_rx.counter = 0;
-		} else {
-			/* All data is processed, complete the process */
-			spi_bee_complete(spi_dev, 0);
-			return;
-		}
+	spi_context_update_tx(&data->ctx, dfs, MIN(data->ctx.tx_len, chunk_len));
+	spi_context_update_rx(&data->ctx, dfs, MIN(data->ctx.rx_len, chunk_len));
+	if (!spi_bee_context_ongoing(spi_dev)) {
+		/* All data is processed, complete the process */
+		spi_bee_complete(spi_dev, 0);
+		return;
 	}
 
 	err = spi_bee_start_dma_transceive(spi_dev);
@@ -734,12 +735,44 @@ void spi_bee_dma_rx_cb(const struct device *dev, void *user_data, uint32_t chann
 
 void spi_bee_dma_tx_cb(const struct device *dev, void *user_data, uint32_t channel, int status)
 {
-	/* TX callback is intentionally left empty. Handled in RX callback. */
+	const struct device *dma_dev = (const struct device *)dev;
+	const struct device *spi_dev = (const struct device *)user_data;
+	const struct spi_bee_config *cfg = spi_dev->config;
+	struct spi_bee_data *data = spi_dev->data;
+	SPI_TypeDef *spi = (SPI_TypeDef *)cfg->reg;
+	const size_t chunk_len = spi_context_max_continuous_chunk(&data->ctx);
+	int dfs = SPI_DATASIZE_TO_BYTE(data->datasize);
+	int err;
 
-	ARG_UNUSED(dev);
-	ARG_UNUSED(user_data);
-	ARG_UNUSED(channel);
-	ARG_UNUSED(status);
+	/* Transfers that receive are completed in the RX callback. */
+	if (cfg->is_slave || data->direction != BEE_SPI_DIR_TX) {
+		return;
+	}
+
+	if (status < 0) {
+		LOG_ERR("dma:%p ch:%d callback gets error: %d", dma_dev, channel, status);
+		spi_bee_complete(spi_dev, status);
+		return;
+	}
+
+	spi_context_update_tx(&data->ctx, dfs, chunk_len);
+
+	if (spi_context_tx_on(&data->ctx)) {
+		err = spi_bee_start_dma_transceive(spi_dev);
+		if (err) {
+			spi_bee_complete(spi_dev, err);
+		}
+		return;
+	}
+
+	/*
+	 * The last frames are still in the TX FIFO. Hand over to the interrupt
+	 * path, which completes once the FIFO is empty and the last frame has
+	 * been shifted out.
+	 */
+	data->tx_frames_left = 0;
+	spi_bee_hw_set_tx_threshold(spi, 0);
+	SPI_INTConfig(spi, SPI_INT_TXE, ENABLE);
 }
 
 #endif /* CONFIG_SPI_BEE_DMA */
@@ -871,9 +904,6 @@ static int spi_bee_start_transfer(const struct device *dev, bool use_dma)
 
 #if defined(CONFIG_SPI_BEE_DMA)
 	if (use_dma) {
-		data->dma_rx.counter = 0;
-		data->dma_tx.counter = 0;
-
 		return spi_bee_start_dma_transceive(dev);
 	}
 #else
@@ -933,8 +963,21 @@ static int spi_bee_transceive_impl(const struct device *dev, const struct spi_co
 	}
 
 #if defined(CONFIG_SPI_BEE_DMA)
-	use_dma = data->direction == BEE_SPI_DIR_FULL && data->dma_rx.dma_dev &&
-		  data->dma_tx.dma_dev;
+	/*
+	 * A single DMA channel is enough for a master transfer in that
+	 * direction, the other cases fall back to interrupts.
+	 */
+	switch (data->direction) {
+	case BEE_SPI_DIR_TX:
+		use_dma = data->dma_tx.dma_dev != NULL;
+		break;
+	case BEE_SPI_DIR_RX:
+		use_dma = data->dma_rx.dma_dev != NULL;
+		break;
+	default:
+		use_dma = data->dma_rx.dma_dev && data->dma_tx.dma_dev;
+		break;
+	}
 #endif
 
 	if (data->direction == BEE_SPI_DIR_RX && !use_dma && frames > 65536) {
@@ -1027,88 +1070,48 @@ static int spi_bee_release(const struct device *dev, const struct spi_config *co
 }
 
 #ifdef CONFIG_SPI_BEE_DMA
-static int spi_bee_dma_init(const struct device *dev)
+static int spi_bee_dma_init(const struct device *dev, bool is_rx)
 {
 	struct spi_bee_data *data = dev->data;
 	const struct spi_bee_config *config = dev->config;
 	SPI_TypeDef *spi = (SPI_TypeDef *)config->reg;
-	int ret = 0;
+	struct spi_dma_stream *stream = is_rx ? &data->dma_rx : &data->dma_tx;
+	uint32_t ch_filter = BIT(stream->dma_channel);
+	int ret;
 
-	if (data->dma_rx.dma_dev != NULL && !device_is_ready(data->dma_rx.dma_dev)) {
-		return -ENODEV;
-	}
-
-	if (data->dma_tx.dma_dev != NULL && !device_is_ready(data->dma_tx.dma_dev)) {
+	if (!device_is_ready(stream->dma_dev)) {
 		return -ENODEV;
 	}
 
 	/*
-	 * Claim the devicetree-assigned channels through the DMA controller's
+	 * Claim the devicetree-assigned channel through the DMA controller's
 	 * allocation bitmap so that dma_request_channel() (e.g. a memory-to-memory
-	 * user on the same controller) can never hand them out again. Using a
+	 * user on the same controller) can never hand it out again. Using a
 	 * BIT(channel) filter forces exactly the DT channel and fails loudly if it
 	 * is already taken.
 	 */
-	if (data->dma_rx.dma_dev != NULL) {
-		uint32_t ch_filter = BIT(data->dma_rx.dma_channel);
-
-		ret = dma_request_channel(data->dma_rx.dma_dev, &ch_filter);
-		if (ret < 0) {
-			LOG_ERR("SPI RX DMA channel %u already in use",
-				data->dma_rx.dma_channel);
-			return ret;
-		}
-	}
-
-	if (data->dma_tx.dma_dev != NULL) {
-		uint32_t ch_filter = BIT(data->dma_tx.dma_channel);
-
-		ret = dma_request_channel(data->dma_tx.dma_dev, &ch_filter);
-		if (ret < 0) {
-			LOG_ERR("SPI TX DMA channel %u already in use",
-				data->dma_tx.dma_channel);
-			return ret;
-		}
-	}
-
-	/* Configure dma rx config */
-	memset(&data->dma_rx.blk_cfg, 0, sizeof(data->dma_rx.blk_cfg));
-
-	data->dma_rx.blk_cfg.source_address = SPI_RX_FIFO_ADDR(spi);
-
-	/* dest not ready */
-	data->dma_rx.blk_cfg.dest_address = 0;
-	data->dma_rx.blk_cfg.source_addr_adj = data->dma_rx.src_addr_increment;
-	data->dma_rx.blk_cfg.dest_addr_adj = data->dma_rx.dst_addr_increment;
-
-	data->dma_rx.blk_cfg.source_reload_en = 0;
-	data->dma_rx.blk_cfg.dest_reload_en = 0;
-
-	data->dma_rx.dma_cfg.head_block = &data->dma_rx.blk_cfg;
-	data->dma_rx.dma_cfg.user_data = (void *)(uintptr_t)dev;
-
-	/* Configure dma tx config */
-	memset(&data->dma_tx.blk_cfg, 0, sizeof(data->dma_tx.blk_cfg));
-
-	data->dma_tx.blk_cfg.dest_address = SPI_TX_FIFO_ADDR(spi);
-
-	data->dma_tx.blk_cfg.source_address = 0; /* not ready */
-
-	data->dma_tx.blk_cfg.source_addr_adj = data->dma_tx.src_addr_increment;
-
-	data->dma_tx.blk_cfg.dest_addr_adj = data->dma_tx.dst_addr_increment;
-
-	data->dma_tx.dma_cfg.head_block = &data->dma_tx.blk_cfg;
-	data->dma_tx.dma_cfg.user_data = (void *)(uintptr_t)dev;
-
-	ret = dma_config(data->dma_rx.dma_dev, data->dma_rx.dma_channel, &data->dma_rx.dma_cfg);
+	ret = dma_request_channel(stream->dma_dev, &ch_filter);
 	if (ret < 0) {
+		LOG_ERR("SPI %s DMA channel %u already in use", is_rx ? "RX" : "TX",
+			stream->dma_channel);
 		return ret;
 	}
 
-	ret = dma_config(data->dma_tx.dma_dev, data->dma_tx.dma_channel, &data->dma_tx.dma_cfg);
+	memset(&stream->blk_cfg, 0, sizeof(stream->blk_cfg));
 
-	return ret;
+	/* The memory side is set up for each transfer. */
+	if (is_rx) {
+		stream->blk_cfg.source_address = SPI_RX_FIFO_ADDR(spi);
+	} else {
+		stream->blk_cfg.dest_address = SPI_TX_FIFO_ADDR(spi);
+	}
+	stream->blk_cfg.source_addr_adj = stream->src_addr_increment;
+	stream->blk_cfg.dest_addr_adj = stream->dst_addr_increment;
+
+	stream->dma_cfg.head_block = &stream->blk_cfg;
+	stream->dma_cfg.user_data = (void *)(uintptr_t)dev;
+
+	return dma_config(stream->dma_dev, stream->dma_channel, &stream->dma_cfg);
 }
 #endif
 
@@ -1136,16 +1139,17 @@ static int spi_bee_init(const struct device *dev)
 #endif
 
 #ifdef CONFIG_SPI_BEE_DMA
-	if ((data->dma_rx.dma_dev && !data->dma_tx.dma_dev) ||
-	    (data->dma_tx.dma_dev && !data->dma_rx.dma_dev)) {
-		LOG_ERR("dma must be enabled for both tx and rx channels");
-		return -ENODEV;
+	if (data->dma_rx.dma_dev != NULL) {
+		ret = spi_bee_dma_init(dev, true);
+		if (ret < 0) {
+			LOG_ERR("rx dma not ready");
+		}
 	}
 
-	if (data->dma_rx.dma_dev && data->dma_tx.dma_dev) {
-		ret = spi_bee_dma_init(dev);
+	if (data->dma_tx.dma_dev != NULL) {
+		ret = spi_bee_dma_init(dev, false);
 		if (ret < 0) {
-			LOG_ERR("dma not ready");
+			LOG_ERR("tx dma not ready");
 		}
 	}
 
@@ -1187,10 +1191,13 @@ static int spi_bee_deinit(const struct device *dev)
 
 #ifdef CONFIG_SPI_BEE_DMA
 	/* spi_bee_dma_init() claims the channels again */
-	if (data->dma_rx.dma_dev != NULL && data->dma_tx.dma_dev != NULL) {
+	if (data->dma_rx.dma_dev != NULL) {
 		dma_stop(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
-		dma_stop(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
 		dma_release_channel(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
+	}
+
+	if (data->dma_tx.dma_dev != NULL) {
+		dma_stop(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
 		dma_release_channel(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
 	}
 #endif
@@ -1237,7 +1244,7 @@ static DEVICE_API(spi, spi_bee_driver_api) = {
 #if defined(CONFIG_SPI_BEE_DMA)
 #define SPI_DMA_CHANNEL(index, dir)                                                                \
 	.dma_##dir = {COND_CODE_1(DT_INST_DMAS_HAS_NAME(index, dir),                               \
-				  (SPI_DMA_CHANNEL_INIT(index, dir)), (0))},
+				  (SPI_DMA_CHANNEL_INIT(index, dir)), ())},
 #else
 #define SPI_DMA_CHANNEL(index, dir)
 #endif
