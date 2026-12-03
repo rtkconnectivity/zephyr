@@ -384,7 +384,10 @@ static void uart_bee_poll_out(const struct device *dev, unsigned char c)
 
 	UART_SendByte(uart, (uint8_t)c);
 
-	while (UART_GetTxFIFODataLen(uart)) {
+	if (IS_ENABLED(CONFIG_UART_BEE_POLL_OUT_WAIT)) {
+		/* Both the TX FIFO and the shift register are empty */
+		while (!UART_GetFlagStatus(uart, UART_FLAG_TX_EMPTY)) {
+		}
 	}
 }
 
