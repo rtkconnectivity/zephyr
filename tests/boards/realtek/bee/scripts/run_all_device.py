@@ -13,6 +13,11 @@ Phases (all by default, pick with --phases):
            --pm-test builds another copy of the test, like the sample in
            realtek-zephyr-project
 
+Each twister scenario and uart_basic_api runs --repeat times on the image that
+was flashed, as an intermittent failure may not show up in a single run. The
+twister build is flashed again after twister and reset for runs 2 and up, its
+console goes to repeat_console.log. The pm phase runs once.
+
 The board is described by a twister hardware map, generated from --board and
 --port into --outdir, --pm adds the bee_pm_device fixture to it. A map given
 with --hardware-map is used instead, --port overrides its port.
@@ -52,6 +57,8 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 RESULT = re.compile(r"(\w+) test (PASS|FAIL): ([^\n]*)")
 WAKEUP = re.compile(r"wakeup_count=(\d+)")
 I2S_RX_S = 3
+# Longest twister scenario on the console, counter basic_api, plus a margin
+REPEAT_TIMEOUT_S = 120
 
 # No wiring first, then the loopback wires
 TWISTER_SCENARIOS = [
@@ -256,7 +263,44 @@ def phase_twister(args, rep):
         if st == ["filtered"]:
             print(f"   {s:<26} SKIP  {ts[0].get('reason', 'filtered')}", flush=True)
             continue
-        rep.add(s, st == ["passed"], ",".join(map(str, st)) or "not run")
+        ok = st == ["passed"]
+        detail = ",".join(map(str, st)) or "not run"
+        # Run 1 is the twister run, one item for all the runs
+        if args.repeat > 1 and st in (["passed"], ["failed"]):
+            fails = ([] if ok else [f"run 1: twister {st[0]}"]) + repeat_twister(
+                args, outdir, ts[0]
+            )
+            ok = not fails
+            detail = "; ".join(fails) or f"{args.repeat} runs passed"
+            s = f"{s} x{args.repeat}"
+        rep.add(s, ok, detail)
+
+
+def repeat_twister(args, outdir, suite):
+    """Flash the twister build again and rerun it by reset, return the failed runs."""
+    s = Path(suite["name"]).name
+    builds = [d for d in outdir.glob(f"*/*/{suite['path']}/{s}") if (d / "zephyr").is_dir()]
+    log = args.outdir / "repeat.log"
+    if len(builds) != 1:
+        return [f"{len(builds)} build dirs in {outdir}"]
+    if not west_flash(args.topdir, builds[0], args.port, log):
+        return [f"flash failed, see {log}"]
+
+    b = Board("dut", args.port, args.baud, args.outdir / "repeat_console.log")
+    b.note(s)
+    fails = []
+    try:
+        for i in range(2, args.repeat + 1):
+            b.reset()
+            m = b.wait_for(r"PROJECT EXECUTION (SUCCESSFUL|FAILED)", REPEAT_TIMEOUT_S)
+            if not m:
+                fails.append(f"run {i}: no summary")
+            elif m.group(1) != "SUCCESSFUL":
+                cases = sorted(set(re.findall(r" FAIL - (\w+)", b.buf)))
+                fails.append(f"run {i}: {' '.join(cases) or 'FAILED'}")
+    finally:
+        b.close()
+    return fails
 
 
 def phase_uart(args, rep):
@@ -271,31 +315,35 @@ def phase_uart(args, rep):
         return
 
     b = Board("dut", args.port, args.baud, args.outdir / "uart_basic_api.log")
+    fails = []
     try:
-        b.reset()
-        pos = 0
-        prompts = 0
-        while prompts < 3:
-            m = b.wait_for(r"Please send characters to serial console", 30, pos)
-            if not m:
-                break
-            pos += m.end()
-            prompts += 1
-            time.sleep(0.2)
-            b.send("\r")
-        m = b.wait_for(r"PROJECT EXECUTION (SUCCESSFUL|FAILED)", 60)
-        suites = re.findall(r"SUITE (\w+) - [\d.]+% \[(\w+)\]", b.buf)
-        ok = (
-            bool(m)
-            and m.group(1) == "SUCCESSFUL"
-            and {n for r, n in suites if r == "PASS"}
-            >= {"uart_basic_api", "uart_basic_api_pending"}
-        )
-        rep.add(
-            "uart_basic_api", ok, m.group(0) if m else f"no summary, {prompts} prompts answered"
-        )
+        for i in range(1, args.repeat + 1):
+            b.reset()
+            pos = 0
+            prompts = 0
+            while prompts < 3:
+                m = b.wait_for(r"Please send characters to serial console", 30, pos)
+                if not m:
+                    break
+                pos += m.end()
+                prompts += 1
+                time.sleep(0.2)
+                b.send("\r")
+            m = b.wait_for(r"PROJECT EXECUTION (SUCCESSFUL|FAILED)", 60)
+            suites = re.findall(r"SUITE (\w+) - [\d.]+% \[(\w+)\]", b.buf)
+            ok = (
+                bool(m)
+                and m.group(1) == "SUCCESSFUL"
+                and {n for r, n in suites if r == "PASS"}
+                >= {"uart_basic_api", "uart_basic_api_pending"}
+            )
+            if not ok:
+                detail = m.group(0) if m else f"no summary, {prompts} prompts answered"
+                fails.append(f"run {i}: {detail}" if args.repeat > 1 else detail)
     finally:
         b.close()
+    name = f"uart_basic_api x{args.repeat}" if args.repeat > 1 else "uart_basic_api"
+    rep.add(name, not fails, "; ".join(fails) or "PROJECT EXECUTION SUCCESSFUL")
 
 
 class DutShell:
@@ -593,6 +641,12 @@ def main():
     ap.add_argument("--peer-port", help="flash/console port of the peer, gpio/qdec/ir need it")
     ap.add_argument("--peer-baud", type=int, default=115200, help="console baud of the peer")
     ap.add_argument("--phases", default="twister,uart,pm")
+    ap.add_argument(
+        "--repeat",
+        type=int,
+        default=3,
+        help="twister/uart: runs of each flashed image, 1 runs it once, default 3",
+    )
     ap.add_argument(
         "--pm-test",
         type=Path,
