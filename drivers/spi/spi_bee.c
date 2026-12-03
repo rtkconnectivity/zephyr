@@ -433,6 +433,16 @@ static void spi_bee_isr(const struct device *dev)
 	const struct spi_bee_config *cfg = dev->config;
 	int err = 0;
 
+	/*
+	 * A request raised while the ISR runs leaves the interrupt pending
+	 * after the FIFO has been serviced or the transfer completed. Ignore
+	 * it, an idle controller would be taken as the end of the transfer
+	 * and complete it a second time.
+	 */
+	if (!SPI_GetINTStatus((SPI_TypeDef *)cfg->reg, SPI_INT_TXE | SPI_INT_RXF)) {
+		return;
+	}
+
 	err = spi_bee_get_err(cfg);
 	if (err) {
 		spi_bee_complete(dev, err);
