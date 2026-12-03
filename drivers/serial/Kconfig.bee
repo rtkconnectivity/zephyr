@@ -15,6 +15,16 @@ config UART_BEE
 	help
 	  This option enables the UART driver for Realtek Bee SoCs.
 
+config UART_BEE_POLL_OUT_WAIT
+	bool "Wait for poll_out completion"
+	default y
+	depends on UART_BEE
+	help
+	  When enabled, uart_poll_out() waits until the character has been
+	  transmitted, matching the UART polling API. Disable to return as soon
+	  as the character is written to the TX FIFO, which is faster but does
+	  not wait for the character to leave the transmitter.
+
 config UART_BEE_KEEP_ACTIVE_TIMEOUT_MSEC
 	int "Milliseconds to keep the UART active after it woke the system up"
 	depends on PM_DEVICE
