@@ -17,11 +17,30 @@
 #include <rtl_pinmux.h>
 #include <system_init.h>
 #include <sys_reset.h>
+#include <debug_port.h>
 
 #include <rtl87x2j_platform_init.h>
 #include <rtl87x2j_btcontroller_init.h>
 
 LOG_MODULE_REGISTER(soc, CONFIG_SOC_LOG_LEVEL);
+
+/*
+ * AON debug port selection. Set exactly one of the switches below to 1; only
+ * that port is configured in soc_late_init_hook(), and its name is printed.
+ * To add a port, add a switch here and a matching branch in the #if chain.
+ */
+#define SOC_AON_DBG_PCSM_STATE_A              0
+#define SOC_AON_DBG_PCK600_CLOCK_CTRL_LVL0    1
+
+#if ((SOC_AON_DBG_PCSM_STATE_A + SOC_AON_DBG_PCK600_CLOCK_CTRL_LVL0) > 1)
+#error "Select only one AON debug port in soc.c"
+#endif
+
+#if SOC_AON_DBG_PCSM_STATE_A
+#define SOC_AON_DEBUG_PORT DEBUG_PCSM_STATE_A
+#elif SOC_AON_DBG_PCK600_CLOCK_CTRL_LVL0
+#define SOC_AON_DEBUG_PORT DEBUG_PCK600_OUTPUT_TO_CLOCK_CTRL_LVL0
+#endif
 
 #ifdef CONFIG_BT
 /* Boundaries of the ".bss.sram" output section, see rtk_bt_controller_bss.ld */
@@ -96,6 +115,10 @@ void soc_late_init_hook(void)
 {
 #ifndef CONFIG_MCUBOOT
 	rtl87x2j_platform_late_init();
+// #ifdef SOC_AON_DEBUG_PORT
+// 	debug_port_aon_output(SOC_AON_DEBUG_PORT, ENABLE);
+// 	printk("AON debug port enabled: %s\n", STRINGIFY(SOC_AON_DEBUG_PORT));
+// #endif
 #endif
 #ifdef CONFIG_BT
 	rtl87x2j_btcontroller_init();
