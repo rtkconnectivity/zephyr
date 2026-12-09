@@ -146,7 +146,8 @@ typedef struct _aux_sec_ctl_t {
 #define IEEE802154_MAX_LENGTH (127)
 #define MAC_FRAME_TX_HDR_LEN  (2)
 #define MAC_FRAME_RX_HDR_LEN  (1)
-#define MAC_FRAME_RX_TAIL_LEN (7)
+/* mac_Rx() copies frm_len + sizeof(mac_rxfifo_tail_t) bytes after the length byte */
+#define MAC_FRAME_RX_TAIL_LEN (sizeof(mac_rxfifo_tail_t))
 #define MAC_FRAME_IMMACK_LEN  (3)
 
 extern volatile uint64_t bt_clk_offset;
