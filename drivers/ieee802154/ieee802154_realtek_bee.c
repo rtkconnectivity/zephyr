@@ -920,17 +920,21 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
     }
 	do
 	{
-		if (p_fc->sec_en) {
+		/*
+		 * A frame that is already secured (by a previous TX attempt of this
+		 * driver, or by the upper layer) must be sent as is. The secured frame
+		 * is written back to the upper layer buffer below, so a retransmission
+		 * hands us ciphertext + MIC; encrypting it again with the same nonce
+		 * would turn the payload back into plaintext and corrupt the MIC.
+		 */
+		if (p_fc->sec_en && !net_pkt_ieee802154_frame_secured(pkt)) {
 			sec_ctl_index = mac_802154_frame_parser_sec_ctrl_offset_get(raw);
 			p_sec_ctl = (aux_sec_ctl_t *)&raw[sec_ctl_index];
 
 			if (p_sec_ctl->key_id_mode == 1) {
-				if (!net_pkt_ieee802154_frame_secured(pkt)) {
-					/* set frame_counter */
-					memcpy(&raw[sec_ctl_index + 1], &sMacFrameCounter, 4);
-					sMacFrameCounter++;
-					net_pkt_set_ieee802154_frame_secured(pkt, true);
-				}
+				/* set frame_counter */
+				memcpy(&raw[sec_ctl_index + 1], &sMacFrameCounter, 4);
+				sMacFrameCounter++;
 
 				p_header = &raw[sec_ctl_index + 1 + 4 + 1];
 				if (p_fc->ie_present) {
@@ -976,11 +980,14 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 				txProcessSecurity(raw);
 				mac_TrigUpperEnc();
 
+				/* Hand the secured frame back so retransmissions reuse it */
 				memcpy(payload, &txn_fifo[MAC_FRAME_TX_HDR_LEN], payload_len);
+				net_pkt_set_ieee802154_frame_secured(pkt, true);
 			} else {
 				mac_LoadTxNPayload(0, payload_len, payload);
 			}
 		} else {
+			/* Plain frame, or frame already secured: send as is */
 			mac_LoadTxNPayload(0, payload_len, payload);
 		}
 		net_pkt_set_ieee802154_mac_hdr_rdy(pkt, true);
