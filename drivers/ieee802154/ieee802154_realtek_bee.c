@@ -238,6 +238,30 @@ static uint8_t sPrevKey[16];
 static uint8_t sCurrKey[16];
 static uint8_t sNextKey[16];
 
+/*
+ * sMacFrameCounter is used by TX frames (thread) and secured Enh-ACKs (ISR),
+ * so reading and incrementing must not be interleaved. Two frames that reuse
+ * a counter are treated as a replay by the peer and silently dropped.
+ */
+static uint32_t rtl87x2g_frame_counter_get_and_inc(void)
+{
+	unsigned int key = irq_lock();
+	uint32_t counter = sMacFrameCounter;
+
+	sMacFrameCounter = counter + 1;
+	irq_unlock(key);
+
+	return counter;
+}
+
+static void rtl87x2g_frame_counter_set(uint32_t counter)
+{
+	unsigned int key = irq_lock();
+
+	sMacFrameCounter = counter;
+	irq_unlock(key);
+}
+
 static struct rtl87x2g_802154_data rtl87x2g_data;
 
 struct rtl87x2g_802154_config {
@@ -392,9 +416,6 @@ bool readFrame(rx_item_t *item, uint8_t pan_idx)
 			mac_LoadTxEnhAckPayload(0, enhack_frm_len, &sEnhAckPsdu[2]);
 		}
 		if (mpan_TrigTxEnhAck(false, enhack_frm_sec_en, pan_idx) == MAC_STS_SUCCESS) {
-			if (enhack_frm_sec_en) {
-				sMacFrameCounter++;
-			}
 			sleep_item.sStayAwake_b.waitAckTxDone = 1;
 		} else {
 			/* ISR context: synchronous logging here stalls the single RX FIFO */
@@ -1031,8 +1052,9 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 
 			if (p_sec_ctl->key_id_mode == 1) {
 				/* set frame_counter */
-				memcpy(&raw[sec_ctl_index + 1], &sMacFrameCounter, 4);
-				sMacFrameCounter++;
+				uint32_t frame_counter = rtl87x2g_frame_counter_get_and_inc();
+
+				memcpy(&raw[sec_ctl_index + 1], &frame_counter, 4);
 
 				p_header = &raw[sec_ctl_index + 1 + 4 + 1];
 				if (p_fc->ie_present) {
@@ -1526,11 +1548,11 @@ static int rtl87x2g_configure(const struct device *dev, enum ieee802154_config_t
 		break;
 
 	case IEEE802154_CONFIG_FRAME_COUNTER:
-		sMacFrameCounter = config->frame_counter;
+		rtl87x2g_frame_counter_set(config->frame_counter);
 		break;
 
 	case IEEE802154_CONFIG_FRAME_COUNTER_IF_LARGER:
-		sMacFrameCounter = config->frame_counter;
+		rtl87x2g_frame_counter_set(config->frame_counter);
 		break;
 
 	case IEEE802154_CONFIG_ENH_ACK_HEADER_IE:
@@ -1778,8 +1800,11 @@ void rxely_handler(uint8_t pan_idx, uint32_t arg)
 					aux.sec_ctl.frame_counter_supp = 0;
 					aux.sec_ctl.asn_in_nonce = 0;
 					aux.sec_ctl.rsv = 0;
-					/* set frame counter */
-					aux.frame_counter = sMacFrameCounter;
+					/*
+					 * Take the counter while building the ACK, not after it
+					 * was sent: a TX frame could reuse it in between.
+					 */
+					aux.frame_counter = rtl87x2g_frame_counter_get_and_inc();
 					aux.key_id = mac_GetRxFrmSecKeyId();
 				}
 
@@ -1817,9 +1842,6 @@ void rxely_handler(uint8_t pan_idx, uint32_t arg)
 									&sEnhAckPsdu[2]);
 					}
 					mpan_TrigTxEnhAck(true, enhack_frm_sec_en, pan_idx);
-					if (enhack_frm_sec_en) {
-						sMacFrameCounter++;
-					}
 					sleep_item.sStayAwake_b.waitAckTxDone = 1;
 				}
 			} else {
