@@ -287,7 +287,8 @@ static void txAckProcessSecurity(uint8_t *raw)
 	}
 	else
 	{
-		DBG_DIRECT("unknown key");
+		/* ISR context: synchronous logging here stalls the single RX FIFO */
+		//DBG_DIRECT("unknown key");
 	}
 	mac_LoadTxEnhAckKey(key);
 	/* set security level */
@@ -385,7 +386,8 @@ bool readFrame(rx_item_t *item, uint8_t pan_idx)
 			}
 			sleep_item.sStayAwake_b.waitAckTxDone = 1;
 		} else {
-			LOG_WRN("enhack tx timeout");
+			/* ISR context: synchronous logging here stalls the single RX FIFO */
+			//LOG_WRN("enhack tx timeout");
 		}
 	}
 
@@ -1691,12 +1693,14 @@ void rxely_handler(uint8_t pan_idx, uint32_t arg)
 extern bool mac_GetTxEnhAckTermedStatus(void);
 void mac_report_enhack_transmit_done(uint8_t pan_idx)
 {
-	uint8_t tx_status = mac_GetTxNStatus();
+	//uint8_t tx_status = mac_GetTxNStatus();
 	enhack_frm_len = 0;
 	if (enhack_frm_sec_en) {
 		enhack_frm_sec_en = false;
 	}
 
+	/* ISR context: synchronous logging here stalls the single RX FIFO */
+	/*
 	if (tx_status & (1 << TXG1S_OFFSET))
     {
         if (mac_GetTxEnhAckTermedStatus())
@@ -1708,6 +1712,7 @@ void mac_report_enhack_transmit_done(uint8_t pan_idx)
             LOG_WRN("txg1 fail %x", tx_status);
         }
     }
+	*/
 
 	if (sleep_item.sStayAwake_b.waitAckTxDone)
 	{
