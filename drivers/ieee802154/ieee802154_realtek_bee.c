@@ -163,6 +163,16 @@ typedef struct {
 static uint16_t rx_tail;
 static uint16_t rx_head;
 static rx_item_t rx_queue[RTL87X2G_802154_RX_BUFFERS];
+/*
+ * Slots written by the ISR and not yet released by the RX thread. The ISR must
+ * not reuse a slot while it is counted here; this also keeps rx_wait below its
+ * limit so no give is lost and the semaphore stays aligned with the ring.
+ */
+static atomic_t rx_count;
+/* Frames drained from the HW FIFO but dropped because rx_queue was full */
+static atomic_t rx_drop_cnt;
+/* Scratch slot used to drain the single HW RX FIFO when rx_queue is full */
+static rx_item_t rx_drop_item;
 
 #define TX_NONE 0
 #define TX_WAIT_ACK 1
@@ -249,6 +259,7 @@ static void dataInit(void)
 		rx_queue[i].sReceivedFrames.psdu = rx_queue[i].sReceivedPsdu;
 	}
 	ack_item.sReceivedFrames.psdu = ack_item.sReceivedPsdu;
+	rx_drop_item.sReceivedFrames.psdu = rx_drop_item.sReceivedPsdu;
 }
 
 static void txAckProcessSecurity(uint8_t *raw)
@@ -592,6 +603,21 @@ static void rtl87x2g_get_eui64(uint8_t *mac)
 	memcpy(mac, sha256_output, sizeof(uint64_t));
 }
 
+/* RX thread is done with rx_queue[rx_head - 1]; hand the slot back to the ISR */
+static void rtl87x2g_rx_slot_release(void)
+{
+	static atomic_val_t reported_drops;
+	atomic_val_t drops;
+
+	atomic_dec(&rx_count);
+
+	drops = atomic_get(&rx_drop_cnt);
+	if (drops != reported_drops) {
+		LOG_WRN("RX queue full, dropped %ld frame(s) in total", (long)drops);
+		reported_drops = drops;
+	}
+}
+
 static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 {
 	struct rtl87x2g_802154_data *rtl87x2g_radio = (struct rtl87x2g_802154_data *)arg1;
@@ -663,6 +689,7 @@ static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 		}
 
 		rx_head = (rx_head + 1) % RTL87X2G_802154_RX_BUFFERS;
+		rtl87x2g_rx_slot_release();
 
 		if (LOG_LEVEL >= LOG_LEVEL_DBG) {
 			log_stack_usage(&rtl87x2g_radio->rx_thread);
@@ -676,6 +703,7 @@ static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 
 drop:
 		rx_head = (rx_head + 1) % RTL87X2G_802154_RX_BUFFERS;
+		rtl87x2g_rx_slot_release();
 
 		net_pkt_unref(pkt);
 	}
@@ -1843,8 +1871,16 @@ void rxack_handler(uint8_t pan_idx, uint32_t arg)
 
 void rxdone_handler(uint8_t pan_idx, uint32_t arg)
 {
+	if (atomic_get(&rx_count) >= RTL87X2G_802154_RX_BUFFERS) {
+		/* Drain the HW FIFO, but never overwrite a slot the RX thread still owns */
+		readFrame(&rx_drop_item, pan_idx);
+		atomic_inc(&rx_drop_cnt);
+		return;
+	}
+
 	readFrame(&rx_queue[rx_tail], pan_idx);
 	rx_tail = (rx_tail + 1) % RTL87X2G_802154_RX_BUFFERS;
+	atomic_inc(&rx_count);
 	k_sem_give(&rtl87x2g_data.rx_wait);
 }
 
