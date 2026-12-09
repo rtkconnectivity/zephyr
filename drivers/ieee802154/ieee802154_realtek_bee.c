@@ -238,6 +238,15 @@ static uint8_t sPrevKey[16];
 static uint8_t sCurrKey[16];
 static uint8_t sNextKey[16];
 
+/* Counter and key index used by the secured Enh-ACK of the frame being processed */
+static uint32_t sEnhAckFrameCounter;
+static uint8_t sEnhAckKeyId;
+/*
+ * enhack_frm_sec_en is cleared when the Enh-ACK transmission completes, which
+ * can happen before the RX-done ISR runs, so latch it while building the ACK.
+ */
+static bool sEnhAckSecPrepared;
+
 /*
  * sMacFrameCounter is used by TX frames (thread) and secured Enh-ACKs (ISR),
  * so reading and incrementing must not be interleaved. Two frames that reuse
@@ -259,6 +268,22 @@ static void rtl87x2g_frame_counter_set(uint32_t counter)
 	unsigned int key = irq_lock();
 
 	sMacFrameCounter = counter;
+	irq_unlock(key);
+}
+
+/*
+ * Only ever move the counter forward. The upper layer is not aware of the
+ * counters consumed by secured Enh-ACKs, so the value it passes can be behind
+ * ours; adopting it would resend counters the peer has already seen and every
+ * following frame would be dropped as a replay.
+ */
+static void rtl87x2g_frame_counter_set_if_larger(uint32_t counter)
+{
+	unsigned int key = irq_lock();
+
+	if (counter > sMacFrameCounter) {
+		sMacFrameCounter = counter;
+	}
 	irq_unlock(key);
 }
 
@@ -402,6 +427,12 @@ bool readFrame(rx_item_t *item, uint8_t pan_idx)
 	 */
 
 	mac_Rx((uint8_t *)prx_fifo);
+
+	/* Enh-ACK for this frame, if any, was prepared in the RX-early ISR */
+	bool enhack_sec = sEnhAckSecPrepared;
+
+	sEnhAckSecPrepared = false;
+
 	prx_fifo_tail = (mac_rxfifo_tail_t *)&receivedFrame->psdu[1 + prx_fifo->frm_len];
 	channel = mac_GetChannel();
 	rssi = mac_GetRSSIFromRaw(prx_fifo_tail->rssi, channel);
@@ -452,6 +483,20 @@ bool readFrame(rx_item_t *item, uint8_t pan_idx)
 		}
 	} else {
 		receivedFrame->ack_seb = false;
+	}
+
+	/*
+	 * The upper layer has to learn which counter the secured Enh-ACK
+	 * consumed, otherwise its frame counter trails the hardware one and a
+	 * later frame counter sync moves ours backwards, after which every frame
+	 * is dropped by the peer as a replay.
+	 */
+	if (receivedFrame->ack_seb && enhack_sec) {
+		receivedFrame->ack_fc = sEnhAckFrameCounter;
+		receivedFrame->ack_keyid = sEnhAckKeyId;
+	} else {
+		receivedFrame->ack_fc = 0;
+		receivedFrame->ack_keyid = 0;
 	}
 
 	/* 0x7E header cmdid propid STREAM_RAW crc16 0x7E */
@@ -702,6 +747,8 @@ static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 
 #if defined(CONFIG_NET_L2_OPENTHREAD)
 		net_pkt_set_ieee802154_ack_seb(pkt, rx_frame->ack_seb);
+		net_pkt_set_ieee802154_ack_fc(pkt, rx_frame->ack_fc);
+		net_pkt_set_ieee802154_ack_keyid(pkt, rx_frame->ack_keyid);
 #endif
 
 		if (net_recv_data(rtl87x2g_radio->iface, pkt) < 0) {
@@ -1552,7 +1599,7 @@ static int rtl87x2g_configure(const struct device *dev, enum ieee802154_config_t
 		break;
 
 	case IEEE802154_CONFIG_FRAME_COUNTER_IF_LARGER:
-		rtl87x2g_frame_counter_set(config->frame_counter);
+		rtl87x2g_frame_counter_set_if_larger(config->frame_counter);
 		break;
 
 	case IEEE802154_CONFIG_ENH_ACK_HEADER_IE:
@@ -1804,8 +1851,11 @@ void rxely_handler(uint8_t pan_idx, uint32_t arg)
 					 * Take the counter while building the ACK, not after it
 					 * was sent: a TX frame could reuse it in between.
 					 */
-					aux.frame_counter = rtl87x2g_frame_counter_get_and_inc();
-					aux.key_id = mac_GetRxFrmSecKeyId();
+					sEnhAckFrameCounter = rtl87x2g_frame_counter_get_and_inc();
+					sEnhAckKeyId = mac_GetRxFrmSecKeyId();
+					sEnhAckSecPrepared = true;
+					aux.frame_counter = sEnhAckFrameCounter;
+					aux.key_id = sEnhAckKeyId;
 				}
 
 				panid = mac_GetPANId();
