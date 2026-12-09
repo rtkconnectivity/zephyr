@@ -912,6 +912,35 @@ static void rtl87x2g_tx_abort(struct rtl87x2g_802154_data *rtl87x2g_radio)
 	}
 }
 
+/* Upper bound for txnif to follow an ACK that was reported first */
+#define TXN_DONE_WAIT_US 2000
+
+/*
+ * The ACK (rxif) can be reported in an earlier MAC ISR run than txnif, so the
+ * TX thread may wake while mac_driver still owns the TXN trigger. mac_driver
+ * clears txntrig_saved only after txnif is handled; until then the next
+ * mac_TrigUpperEnc()/mac_TrigTxN() is refused. Wait for that handover so each
+ * call returns with the TXN FIFO free.
+ *
+ * TODO: reads mac_driver internal state (drv == pmac_driver), same temporary
+ * coupling as rtl87x2g_tx_abort().
+ */
+static bool rtl87x2g_wait_txn_idle(void)
+{
+	volatile uint32_t *tx_at_saved = (volatile uint32_t *)&drv.tx_given_time_set_saved.w;
+	uint32_t waited = 0;
+
+	while (drv.txntrig_saved.w != 0 || *tx_at_saved != 0) {
+		if (waited >= TXN_DONE_WAIT_US) {
+			return false;
+		}
+		k_busy_wait(10);
+		waited += 10;
+	}
+
+	return true;
+}
+
 extern uint32_t mac_SetTxNCsmaDetail(bool enable, uint8_t be);
 static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, struct net_pkt *pkt,
 		       struct net_buf *frag)
@@ -955,6 +984,12 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
     }
 	do
 	{
+		/* The TXN FIFO must not be rewritten while mac_driver still owns it */
+		if (!rtl87x2g_wait_txn_idle()) {
+			LOG_WRN("TXN still busy, dropping stale trigger");
+			rtl87x2g_tx_abort(rtl87x2g_radio);
+		}
+
 		/*
 		 * A frame that is already secured (by a previous TX attempt of this
 		 * driver, or by the upper layer) must be sent as is. The secured frame
@@ -1013,7 +1048,12 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 					}
 				}
 				txProcessSecurity(raw);
-				mac_TrigUpperEnc();
+				if (!mac_TrigUpperEnc()) {
+					/* FIFO does not hold a valid secured frame; keep payload plain */
+					LOG_WRN("TX encryption failed");
+					ret = -EIO;
+					break;
+				}
 
 				/* Hand the secured frame back so retransmissions reuse it */
 				memcpy(payload, &txn_fifo[MAC_FRAME_TX_HDR_LEN], payload_len);
@@ -1029,8 +1069,9 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 
         rtl87x2g_tx_started(dev, pkt, frag);
 
-        /* Reset semaphore in case ACK was received after timeout */
-        //k_sem_reset(&rtl87x2g_radio->tx_wait);
+		/* Drop any completion left over from an earlier TX before triggering */
+		rtl87x2g_radio->tx_result = TX_NONE;
+		k_sem_reset(&rtl87x2g_radio->tx_wait);
 
 		diff = 0;
 		switch (mode) {
@@ -1066,14 +1107,6 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 		 */
 		if (trig_sts != MAC_STS_SUCCESS) {
 			LOG_WRN("TX trigger failed: %u", trig_sts);
-			if (trig_sts == MAC_STS_TEMPORARY_UNAVAILABLE) {
-				/*
-				 * TX is serialized by this function, so a pending trigger
-				 * here is stale state left behind by an earlier TX.
-				 * Drop it, otherwise every retry fails the same way.
-				 */
-				rtl87x2g_tx_abort(rtl87x2g_radio);
-			}
 			ret = -EBUSY;
 			break;
 		}
@@ -1087,6 +1120,9 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 			ret = -EIO;
 			break;
 		}
+
+		/* Woken by an early ACK: let the matching txnif close the TXN transaction */
+		(void)rtl87x2g_wait_txn_idle();
 
 		switch (rtl87x2g_radio->tx_result) {
 		case TX_WAIT_ACK:
@@ -1595,6 +1631,12 @@ extern bool mac_GetTxNTermedStatus(void);
 void txn_handler(uint8_t pan_idx, uint32_t txn_trig)
 {
 	uint8_t tx_status = mac_GetTxNStatus();
+
+	/* ACK was reported in an earlier ISR run and already completed this TX */
+	if (rtl87x2g_data.tx_result == TX_WAIT_ACK)
+	{
+		return;
+	}
 
 	if (tx_status & (1 << CCAFAIL_OFFSET))
     {
