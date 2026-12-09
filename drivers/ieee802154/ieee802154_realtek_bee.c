@@ -878,6 +878,40 @@ static void rtl87x2g_tx_started(const struct device *dev, struct net_pkt *pkt, s
 	}
 }
 
+extern bool mac_GrantPHYStatus(void);
+
+/*
+ * Give up on a TX whose completion interrupt never arrived (e.g. PHY grant
+ * never given under BT coexistence, or a lost txnif).
+ *
+ * mac_driver has no public TX cancel API. Clearing the saved trigger state
+ * makes the MAC ISR treat a late txnif/txnterrif as "no pending transaction"
+ * and ignore it, and lets the next mac_TrigTxN() run instead of returning
+ * MAC_STS_TEMPORARY_UNAVAILABLE forever. A completion that raced with the
+ * timeout is discarded together with its tx_wait give.
+ *
+ * TODO: temporary workaround. This pokes mac_driver internal state
+ * (drv == pmac_driver) from the port layer and cannot disarm a TX-at timer
+ * already written to MAC->tx_given_time_set. Replace with a public HAL
+ * cancel API (e.g. mac_TxNCancel()) once mac_driver provides one.
+ */
+static void rtl87x2g_tx_abort(struct rtl87x2g_802154_data *rtl87x2g_radio)
+{
+	unsigned int key = irq_lock();
+
+	drv.txntrig_saved.w = 0;
+	drv.tx_given_time_set_saved.w = 0;
+	drv.mac_radio_state = MAC_RADIO_STATE_RX;
+	k_sem_reset(&rtl87x2g_radio->tx_wait);
+
+	irq_unlock(key);
+
+	/* Only reset the RF if we own it; it may be stuck in TX */
+	if (mac_GrantPHYStatus()) {
+		mac_RstRF();
+	}
+}
+
 extern uint32_t mac_SetTxNCsmaDetail(bool enable, uint8_t be);
 static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, struct net_pkt *pkt,
 		       struct net_buf *frag)
@@ -900,6 +934,7 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 	uint64_t target_us;
 	uint32_t diff;
 	int ret = 0;
+	uint8_t trig_sts;
     uint8_t cca_fail_cnt = 0;
     bool tx_complete = false;
 
@@ -997,9 +1032,10 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
         /* Reset semaphore in case ACK was received after timeout */
         //k_sem_reset(&rtl87x2g_radio->tx_wait);
 
+		diff = 0;
 		switch (mode) {
 			case IEEE802154_TX_MODE_DIRECT:
-                mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
+				trig_sts = mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
 				break;
 
 			case IEEE802154_TX_MODE_TXTIME_CCA:
@@ -1008,20 +1044,49 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 				if (target_us > now)
 				{
 					diff = target_us - now;
-					mpan_TrigTxNAtUS(p_fc->ack_req, false, true, mac_GetCurrentBTUS() + diff, pan_idx);
+					trig_sts = mpan_TrigTxNAtUS(p_fc->ack_req, false, true,
+								    mac_GetCurrentBTUS() + diff, pan_idx);
 				}
 				else
 				{
-					mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
+					trig_sts = mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
 				}
 				break;
 
 			default:
+				trig_sts = MAC_STS_INVALID_PARAMETER;
 				break;
 		}
 
+		/*
+		 * No TX-done interrupt follows a failed trigger
+		 * (MAC_STS_TEMPORARY_UNAVAILABLE, or MAC_STS_CHANNEL_BUSY on PTA grant
+		 * failure), so waiting would block forever. Report channel access
+		 * failure and let the upper layer back off and retry.
+		 */
+		if (trig_sts != MAC_STS_SUCCESS) {
+			LOG_WRN("TX trigger failed: %u", trig_sts);
+			if (trig_sts == MAC_STS_TEMPORARY_UNAVAILABLE) {
+				/*
+				 * TX is serialized by this function, so a pending trigger
+				 * here is stale state left behind by an earlier TX.
+				 * Drop it, otherwise every retry fails the same way.
+				 */
+				rtl87x2g_tx_abort(rtl87x2g_radio);
+			}
+			ret = -EBUSY;
+			break;
+		}
+
 		/* Wait for the callback from the radio driver. */
-		k_sem_take(&rtl87x2g_radio->tx_wait, K_FOREVER);
+		if (k_sem_take(&rtl87x2g_radio->tx_wait,
+			       K_USEC(diff + CONFIG_IEEE802154_REALTEK_BEE_TX_TIMEOUT_MS *
+						 USEC_PER_MSEC)) != 0) {
+			LOG_WRN("TX done timeout");
+			rtl87x2g_tx_abort(rtl87x2g_radio);
+			ret = -EIO;
+			break;
+		}
 
 		switch (rtl87x2g_radio->tx_result) {
 		case TX_WAIT_ACK:
