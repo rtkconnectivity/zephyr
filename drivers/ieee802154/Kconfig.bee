@@ -2,3 +2,15 @@ config IEEE802154_REALTEK_BEE
 	bool "bee series IEEE 802.15.4 Driver"
 	default y
 	depends on DT_HAS_REALTEK_BEE_IEEE802154_ENABLED
+
+config IEEE802154_REALTEK_BEE_TX_TIMEOUT_MS
+	int "TX completion timeout in milliseconds"
+	default 100
+	range 10 10000
+	depends on IEEE802154_REALTEK_BEE
+	help
+	  Maximum time to wait for the TX-done (or ACK) interrupt after a
+	  frame has been triggered. For delayed (TXTIME) transmissions the
+	  remaining delay is added on top. On expiry the pending TX is dropped
+	  and -EIO is reported, so a lost interrupt or a PHY grant that never
+	  arrives (e.g. under BT coexistence) cannot block the TX path forever.

@@ -146,7 +146,8 @@ typedef struct _aux_sec_ctl_t {
 #define IEEE802154_MAX_LENGTH (127)
 #define MAC_FRAME_TX_HDR_LEN  (2)
 #define MAC_FRAME_RX_HDR_LEN  (1)
-#define MAC_FRAME_RX_TAIL_LEN (7)
+/* mac_Rx() copies frm_len + sizeof(mac_rxfifo_tail_t) bytes after the length byte */
+#define MAC_FRAME_RX_TAIL_LEN (sizeof(mac_rxfifo_tail_t))
 #define MAC_FRAME_IMMACK_LEN  (3)
 
 extern volatile uint64_t bt_clk_offset;
@@ -162,6 +163,16 @@ typedef struct {
 static uint16_t rx_tail;
 static uint16_t rx_head;
 static rx_item_t rx_queue[RTL87X2G_802154_RX_BUFFERS];
+/*
+ * Slots written by the ISR and not yet released by the RX thread. The ISR must
+ * not reuse a slot while it is counted here; this also keeps rx_wait below its
+ * limit so no give is lost and the semaphore stays aligned with the ring.
+ */
+static atomic_t rx_count;
+/* Frames drained from the HW FIFO but dropped because rx_queue was full */
+static atomic_t rx_drop_cnt;
+/* Scratch slot used to drain the single HW RX FIFO when rx_queue is full */
+static rx_item_t rx_drop_item;
 
 #define TX_NONE 0
 #define TX_WAIT_ACK 1
@@ -227,6 +238,55 @@ static uint8_t sPrevKey[16];
 static uint8_t sCurrKey[16];
 static uint8_t sNextKey[16];
 
+/* Counter and key index used by the secured Enh-ACK of the frame being processed */
+static uint32_t sEnhAckFrameCounter;
+static uint8_t sEnhAckKeyId;
+/*
+ * enhack_frm_sec_en is cleared when the Enh-ACK transmission completes, which
+ * can happen before the RX-done ISR runs, so latch it while building the ACK.
+ */
+static bool sEnhAckSecPrepared;
+
+/*
+ * sMacFrameCounter is used by TX frames (thread) and secured Enh-ACKs (ISR),
+ * so reading and incrementing must not be interleaved. Two frames that reuse
+ * a counter are treated as a replay by the peer and silently dropped.
+ */
+static uint32_t rtl87x2g_frame_counter_get_and_inc(void)
+{
+	unsigned int key = irq_lock();
+	uint32_t counter = sMacFrameCounter;
+
+	sMacFrameCounter = counter + 1;
+	irq_unlock(key);
+
+	return counter;
+}
+
+static void rtl87x2g_frame_counter_set(uint32_t counter)
+{
+	unsigned int key = irq_lock();
+
+	sMacFrameCounter = counter;
+	irq_unlock(key);
+}
+
+/*
+ * Only ever move the counter forward. The upper layer is not aware of the
+ * counters consumed by secured Enh-ACKs, so the value it passes can be behind
+ * ours; adopting it would resend counters the peer has already seen and every
+ * following frame would be dropped as a replay.
+ */
+static void rtl87x2g_frame_counter_set_if_larger(uint32_t counter)
+{
+	unsigned int key = irq_lock();
+
+	if (counter > sMacFrameCounter) {
+		sMacFrameCounter = counter;
+	}
+	irq_unlock(key);
+}
+
 static struct rtl87x2g_802154_data rtl87x2g_data;
 
 struct rtl87x2g_802154_config {
@@ -248,6 +308,7 @@ static void dataInit(void)
 		rx_queue[i].sReceivedFrames.psdu = rx_queue[i].sReceivedPsdu;
 	}
 	ack_item.sReceivedFrames.psdu = ack_item.sReceivedPsdu;
+	rx_drop_item.sReceivedFrames.psdu = rx_drop_item.sReceivedPsdu;
 }
 
 static void txAckProcessSecurity(uint8_t *raw)
@@ -286,7 +347,8 @@ static void txAckProcessSecurity(uint8_t *raw)
 	}
 	else
 	{
-		DBG_DIRECT("unknown key");
+		/* ISR context: synchronous logging here stalls the single RX FIFO */
+		//DBG_DIRECT("unknown key");
 	}
 	mac_LoadTxEnhAckKey(key);
 	/* set security level */
@@ -365,6 +427,12 @@ bool readFrame(rx_item_t *item, uint8_t pan_idx)
 	 */
 
 	mac_Rx((uint8_t *)prx_fifo);
+
+	/* Enh-ACK for this frame, if any, was prepared in the RX-early ISR */
+	bool enhack_sec = sEnhAckSecPrepared;
+
+	sEnhAckSecPrepared = false;
+
 	prx_fifo_tail = (mac_rxfifo_tail_t *)&receivedFrame->psdu[1 + prx_fifo->frm_len];
 	channel = mac_GetChannel();
 	rssi = mac_GetRSSIFromRaw(prx_fifo_tail->rssi, channel);
@@ -379,12 +447,10 @@ bool readFrame(rx_item_t *item, uint8_t pan_idx)
 			mac_LoadTxEnhAckPayload(0, enhack_frm_len, &sEnhAckPsdu[2]);
 		}
 		if (mpan_TrigTxEnhAck(false, enhack_frm_sec_en, pan_idx) == MAC_STS_SUCCESS) {
-			if (enhack_frm_sec_en) {
-				sMacFrameCounter++;
-			}
 			sleep_item.sStayAwake_b.waitAckTxDone = 1;
 		} else {
-			LOG_WRN("enhack tx timeout");
+			/* ISR context: synchronous logging here stalls the single RX FIFO */
+			//LOG_WRN("enhack tx timeout");
 		}
 	}
 
@@ -417,6 +483,20 @@ bool readFrame(rx_item_t *item, uint8_t pan_idx)
 		}
 	} else {
 		receivedFrame->ack_seb = false;
+	}
+
+	/*
+	 * The upper layer has to learn which counter the secured Enh-ACK
+	 * consumed, otherwise its frame counter trails the hardware one and a
+	 * later frame counter sync moves ours backwards, after which every frame
+	 * is dropped by the peer as a replay.
+	 */
+	if (receivedFrame->ack_seb && enhack_sec) {
+		receivedFrame->ack_fc = sEnhAckFrameCounter;
+		receivedFrame->ack_keyid = sEnhAckKeyId;
+	} else {
+		receivedFrame->ack_fc = 0;
+		receivedFrame->ack_keyid = 0;
 	}
 
 	/* 0x7E header cmdid propid STREAM_RAW crc16 0x7E */
@@ -589,6 +669,21 @@ static void rtl87x2g_get_eui64(uint8_t *mac)
 	memcpy(mac, sha256_output, sizeof(uint64_t));
 }
 
+/* RX thread is done with rx_queue[rx_head - 1]; hand the slot back to the ISR */
+static void rtl87x2g_rx_slot_release(void)
+{
+	static atomic_val_t reported_drops;
+	atomic_val_t drops;
+
+	atomic_dec(&rx_count);
+
+	drops = atomic_get(&rx_drop_cnt);
+	if (drops != reported_drops) {
+		LOG_WRN("RX queue full, dropped %ld frame(s) in total", (long)drops);
+		reported_drops = drops;
+	}
+}
+
 static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 {
 	struct rtl87x2g_802154_data *rtl87x2g_radio = (struct rtl87x2g_802154_data *)arg1;
@@ -652,6 +747,8 @@ static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 
 #if defined(CONFIG_NET_L2_OPENTHREAD)
 		net_pkt_set_ieee802154_ack_seb(pkt, rx_frame->ack_seb);
+		net_pkt_set_ieee802154_ack_fc(pkt, rx_frame->ack_fc);
+		net_pkt_set_ieee802154_ack_keyid(pkt, rx_frame->ack_keyid);
 #endif
 
 		if (net_recv_data(rtl87x2g_radio->iface, pkt) < 0) {
@@ -660,6 +757,7 @@ static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 		}
 
 		rx_head = (rx_head + 1) % RTL87X2G_802154_RX_BUFFERS;
+		rtl87x2g_rx_slot_release();
 
 		if (LOG_LEVEL >= LOG_LEVEL_DBG) {
 			log_stack_usage(&rtl87x2g_radio->rx_thread);
@@ -673,6 +771,7 @@ static void rtl87x2g_rx_thread(void *arg1, void *arg2, void *arg3)
 
 drop:
 		rx_head = (rx_head + 1) % RTL87X2G_802154_RX_BUFFERS;
+		rtl87x2g_rx_slot_release();
 
 		net_pkt_unref(pkt);
 	}
@@ -875,6 +974,69 @@ static void rtl87x2g_tx_started(const struct device *dev, struct net_pkt *pkt, s
 	}
 }
 
+extern bool mac_GrantPHYStatus(void);
+
+/*
+ * Give up on a TX whose completion interrupt never arrived (e.g. PHY grant
+ * never given under BT coexistence, or a lost txnif).
+ *
+ * mac_driver has no public TX cancel API. Clearing the saved trigger state
+ * makes the MAC ISR treat a late txnif/txnterrif as "no pending transaction"
+ * and ignore it, and lets the next mac_TrigTxN() run instead of returning
+ * MAC_STS_TEMPORARY_UNAVAILABLE forever. A completion that raced with the
+ * timeout is discarded together with its tx_wait give.
+ *
+ * TODO: temporary workaround. This pokes mac_driver internal state
+ * (drv == pmac_driver) from the port layer and cannot disarm a TX-at timer
+ * already written to MAC->tx_given_time_set. Replace with a public HAL
+ * cancel API (e.g. mac_TxNCancel()) once mac_driver provides one.
+ */
+static void rtl87x2g_tx_abort(struct rtl87x2g_802154_data *rtl87x2g_radio)
+{
+	unsigned int key = irq_lock();
+
+	drv.txntrig_saved.w = 0;
+	drv.tx_given_time_set_saved.w = 0;
+	drv.mac_radio_state = MAC_RADIO_STATE_RX;
+	k_sem_reset(&rtl87x2g_radio->tx_wait);
+
+	irq_unlock(key);
+
+	/* Only reset the RF if we own it; it may be stuck in TX */
+	if (mac_GrantPHYStatus()) {
+		mac_RstRF();
+	}
+}
+
+/* Upper bound for txnif to follow an ACK that was reported first */
+#define TXN_DONE_WAIT_US 2000
+
+/*
+ * The ACK (rxif) can be reported in an earlier MAC ISR run than txnif, so the
+ * TX thread may wake while mac_driver still owns the TXN trigger. mac_driver
+ * clears txntrig_saved only after txnif is handled; until then the next
+ * mac_TrigUpperEnc()/mac_TrigTxN() is refused. Wait for that handover so each
+ * call returns with the TXN FIFO free.
+ *
+ * TODO: reads mac_driver internal state (drv == pmac_driver), same temporary
+ * coupling as rtl87x2g_tx_abort().
+ */
+static bool rtl87x2g_wait_txn_idle(void)
+{
+	volatile uint32_t *tx_at_saved = (volatile uint32_t *)&drv.tx_given_time_set_saved.w;
+	uint32_t waited = 0;
+
+	while (drv.txntrig_saved.w != 0 || *tx_at_saved != 0) {
+		if (waited >= TXN_DONE_WAIT_US) {
+			return false;
+		}
+		k_busy_wait(10);
+		waited += 10;
+	}
+
+	return true;
+}
+
 extern uint32_t mac_SetTxNCsmaDetail(bool enable, uint8_t be);
 static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, struct net_pkt *pkt,
 		       struct net_buf *frag)
@@ -897,6 +1059,7 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 	uint64_t target_us;
 	uint32_t diff;
 	int ret = 0;
+	uint8_t trig_sts;
     uint8_t cca_fail_cnt = 0;
     bool tx_complete = false;
 
@@ -917,17 +1080,28 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
     }
 	do
 	{
-		if (p_fc->sec_en) {
+		/* The TXN FIFO must not be rewritten while mac_driver still owns it */
+		if (!rtl87x2g_wait_txn_idle()) {
+			LOG_WRN("TXN still busy, dropping stale trigger");
+			rtl87x2g_tx_abort(rtl87x2g_radio);
+		}
+
+		/*
+		 * A frame that is already secured (by a previous TX attempt of this
+		 * driver, or by the upper layer) must be sent as is. The secured frame
+		 * is written back to the upper layer buffer below, so a retransmission
+		 * hands us ciphertext + MIC; encrypting it again with the same nonce
+		 * would turn the payload back into plaintext and corrupt the MIC.
+		 */
+		if (p_fc->sec_en && !net_pkt_ieee802154_frame_secured(pkt)) {
 			sec_ctl_index = mac_802154_frame_parser_sec_ctrl_offset_get(raw);
 			p_sec_ctl = (aux_sec_ctl_t *)&raw[sec_ctl_index];
 
 			if (p_sec_ctl->key_id_mode == 1) {
-				if (!net_pkt_ieee802154_frame_secured(pkt)) {
-					/* set frame_counter */
-					memcpy(&raw[sec_ctl_index + 1], &sMacFrameCounter, 4);
-					sMacFrameCounter++;
-					net_pkt_set_ieee802154_frame_secured(pkt, true);
-				}
+				/* set frame_counter */
+				uint32_t frame_counter = rtl87x2g_frame_counter_get_and_inc();
+
+				memcpy(&raw[sec_ctl_index + 1], &frame_counter, 4);
 
 				p_header = &raw[sec_ctl_index + 1 + 4 + 1];
 				if (p_fc->ie_present) {
@@ -971,25 +1145,35 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 					}
 				}
 				txProcessSecurity(raw);
-				mac_TrigUpperEnc();
+				if (!mac_TrigUpperEnc()) {
+					/* FIFO does not hold a valid secured frame; keep payload plain */
+					LOG_WRN("TX encryption failed");
+					ret = -EIO;
+					break;
+				}
 
+				/* Hand the secured frame back so retransmissions reuse it */
 				memcpy(payload, &txn_fifo[MAC_FRAME_TX_HDR_LEN], payload_len);
+				net_pkt_set_ieee802154_frame_secured(pkt, true);
 			} else {
 				mac_LoadTxNPayload(0, payload_len, payload);
 			}
 		} else {
+			/* Plain frame, or frame already secured: send as is */
 			mac_LoadTxNPayload(0, payload_len, payload);
 		}
 		net_pkt_set_ieee802154_mac_hdr_rdy(pkt, true);
 
         rtl87x2g_tx_started(dev, pkt, frag);
 
-        /* Reset semaphore in case ACK was received after timeout */
-        //k_sem_reset(&rtl87x2g_radio->tx_wait);
+		/* Drop any completion left over from an earlier TX before triggering */
+		rtl87x2g_radio->tx_result = TX_NONE;
+		k_sem_reset(&rtl87x2g_radio->tx_wait);
 
+		diff = 0;
 		switch (mode) {
 			case IEEE802154_TX_MODE_DIRECT:
-                mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
+				trig_sts = mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
 				break;
 
 			case IEEE802154_TX_MODE_TXTIME_CCA:
@@ -998,20 +1182,44 @@ static int rtl87x2g_tx(const struct device *dev, enum ieee802154_tx_mode mode, s
 				if (target_us > now)
 				{
 					diff = target_us - now;
-					mpan_TrigTxNAtUS(p_fc->ack_req, false, true, mac_GetCurrentBTUS() + diff, pan_idx);
+					trig_sts = mpan_TrigTxNAtUS(p_fc->ack_req, false, true,
+								    mac_GetCurrentBTUS() + diff, pan_idx);
 				}
 				else
 				{
-					mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
+					trig_sts = mpan_TrigTxN(p_fc->ack_req, false, pan_idx);
 				}
 				break;
 
 			default:
+				trig_sts = MAC_STS_INVALID_PARAMETER;
 				break;
 		}
 
+		/*
+		 * No TX-done interrupt follows a failed trigger
+		 * (MAC_STS_TEMPORARY_UNAVAILABLE, or MAC_STS_CHANNEL_BUSY on PTA grant
+		 * failure), so waiting would block forever. Report channel access
+		 * failure and let the upper layer back off and retry.
+		 */
+		if (trig_sts != MAC_STS_SUCCESS) {
+			LOG_WRN("TX trigger failed: %u", trig_sts);
+			ret = -EBUSY;
+			break;
+		}
+
 		/* Wait for the callback from the radio driver. */
-		k_sem_take(&rtl87x2g_radio->tx_wait, K_FOREVER);
+		if (k_sem_take(&rtl87x2g_radio->tx_wait,
+			       K_USEC(diff + CONFIG_IEEE802154_REALTEK_BEE_TX_TIMEOUT_MS *
+						 USEC_PER_MSEC)) != 0) {
+			LOG_WRN("TX done timeout");
+			rtl87x2g_tx_abort(rtl87x2g_radio);
+			ret = -EIO;
+			break;
+		}
+
+		/* Woken by an early ACK: let the matching txnif close the TXN transaction */
+		(void)rtl87x2g_wait_txn_idle();
 
 		switch (rtl87x2g_radio->tx_result) {
 		case TX_WAIT_ACK:
@@ -1387,11 +1595,11 @@ static int rtl87x2g_configure(const struct device *dev, enum ieee802154_config_t
 		break;
 
 	case IEEE802154_CONFIG_FRAME_COUNTER:
-		sMacFrameCounter = config->frame_counter;
+		rtl87x2g_frame_counter_set(config->frame_counter);
 		break;
 
 	case IEEE802154_CONFIG_FRAME_COUNTER_IF_LARGER:
-		sMacFrameCounter = config->frame_counter;
+		rtl87x2g_frame_counter_set_if_larger(config->frame_counter);
 		break;
 
 	case IEEE802154_CONFIG_ENH_ACK_HEADER_IE:
@@ -1521,6 +1729,12 @@ void txn_handler(uint8_t pan_idx, uint32_t txn_trig)
 {
 	uint8_t tx_status = mac_GetTxNStatus();
 
+	/* ACK was reported in an earlier ISR run and already completed this TX */
+	if (rtl87x2g_data.tx_result == TX_WAIT_ACK)
+	{
+		return;
+	}
+
 	if (tx_status & (1 << CCAFAIL_OFFSET))
     {
         rtl87x2g_data.tx_result = TX_CCA_FAIL;
@@ -1633,9 +1847,15 @@ void rxely_handler(uint8_t pan_idx, uint32_t arg)
 					aux.sec_ctl.frame_counter_supp = 0;
 					aux.sec_ctl.asn_in_nonce = 0;
 					aux.sec_ctl.rsv = 0;
-					/* set frame counter */
-					aux.frame_counter = sMacFrameCounter;
-					aux.key_id = mac_GetRxFrmSecKeyId();
+					/*
+					 * Take the counter while building the ACK, not after it
+					 * was sent: a TX frame could reuse it in between.
+					 */
+					sEnhAckFrameCounter = rtl87x2g_frame_counter_get_and_inc();
+					sEnhAckKeyId = mac_GetRxFrmSecKeyId();
+					sEnhAckSecPrepared = true;
+					aux.frame_counter = sEnhAckFrameCounter;
+					aux.key_id = sEnhAckKeyId;
 				}
 
 				panid = mac_GetPANId();
@@ -1672,9 +1892,6 @@ void rxely_handler(uint8_t pan_idx, uint32_t arg)
 									&sEnhAckPsdu[2]);
 					}
 					mpan_TrigTxEnhAck(true, enhack_frm_sec_en, pan_idx);
-					if (enhack_frm_sec_en) {
-						sMacFrameCounter++;
-					}
 					sleep_item.sStayAwake_b.waitAckTxDone = 1;
 				}
 			} else {
@@ -1690,12 +1907,14 @@ void rxely_handler(uint8_t pan_idx, uint32_t arg)
 extern bool mac_GetTxEnhAckTermedStatus(void);
 void mac_report_enhack_transmit_done(uint8_t pan_idx)
 {
-	uint8_t tx_status = mac_GetTxNStatus();
+	//uint8_t tx_status = mac_GetTxNStatus();
 	enhack_frm_len = 0;
 	if (enhack_frm_sec_en) {
 		enhack_frm_sec_en = false;
 	}
 
+	/* ISR context: synchronous logging here stalls the single RX FIFO */
+	/*
 	if (tx_status & (1 << TXG1S_OFFSET))
     {
         if (mac_GetTxEnhAckTermedStatus())
@@ -1707,6 +1926,7 @@ void mac_report_enhack_transmit_done(uint8_t pan_idx)
             LOG_WRN("txg1 fail %x", tx_status);
         }
     }
+	*/
 
 	if (sleep_item.sStayAwake_b.waitAckTxDone)
 	{
@@ -1723,8 +1943,16 @@ void rxack_handler(uint8_t pan_idx, uint32_t arg)
 
 void rxdone_handler(uint8_t pan_idx, uint32_t arg)
 {
+	if (atomic_get(&rx_count) >= RTL87X2G_802154_RX_BUFFERS) {
+		/* Drain the HW FIFO, but never overwrite a slot the RX thread still owns */
+		readFrame(&rx_drop_item, pan_idx);
+		atomic_inc(&rx_drop_cnt);
+		return;
+	}
+
 	readFrame(&rx_queue[rx_tail], pan_idx);
 	rx_tail = (rx_tail + 1) % RTL87X2G_802154_RX_BUFFERS;
+	atomic_inc(&rx_count);
 	k_sem_give(&rtl87x2g_data.rx_wait);
 }
 
