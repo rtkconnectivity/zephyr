@@ -47,8 +47,6 @@ LOG_MODULE_REGISTER(can_bee, CONFIG_CAN_LOG_LEVEL);
 #define BEE_CAN_CLEAR_ERR_STATUS(can, flag)		CAN_CLearErrorStatus(flag)
 #define BEE_CAN_GET_ERR_PASSIVE_STATUS(can)		CAN_GetErrorPassiveStatus()
 #define BEE_CAN_GET_ERR_WARNING_STATUS(can)		CAN_GetErrorWarningStatus()
-#define BEE_CAN_GET_TX_ERR_CNT(can)			CAN_GetTxErrorCnt()
-#define BEE_CAN_GET_RX_ERR_CNT(can)			CAN_GetRxErrorCnt()
 #define BEE_CAN_SET_TEST_MODE(can, mode)		CAN_SetTestMode(mode)
 #define BEE_CAN_AUTO_RE_TX_CMD(can, state)		CAN_AutoReTxCmd(state)
 #define BEE_CAN_SET_TIMING(can, timing)			CAN_SetTiming(timing)
@@ -78,8 +76,6 @@ LOG_MODULE_REGISTER(can_bee, CONFIG_CAN_LOG_LEVEL);
 #define BEE_CAN_CLEAR_ERR_STATUS(can, flag)		CAN_CLearErrorStatus(can, flag)
 #define BEE_CAN_GET_ERR_PASSIVE_STATUS(can)		CAN_GetErrorPassiveStatus(can)
 #define BEE_CAN_GET_ERR_WARNING_STATUS(can)		CAN_GetErrorWarningStatus(can)
-#define BEE_CAN_GET_TX_ERR_CNT(can)			CAN_GetTxErrorCnt(can)
-#define BEE_CAN_GET_RX_ERR_CNT(can)			CAN_GetRxErrorCnt(can)
 #define BEE_CAN_SET_TEST_MODE(can, mode)		CAN_SetTestMode(can, mode)
 #define BEE_CAN_AUTO_RE_TX_CMD(can, state)		CAN_AutoReTxCmd(can, state)
 #define BEE_CAN_SET_TIMING(can, timing)			CAN_SetTiming(can, timing)
@@ -97,6 +93,51 @@ LOG_MODULE_REGISTER(can_bee, CONFIG_CAN_LOG_LEVEL);
 #define BEE_CAN_CLEAR_MB_RX_DONE_FLAG(can, ...)		CAN_ClearMBnRxDoneFlag(can, __VA_ARGS__)
 
 #endif
+
+/* Interval of polling for the end of an automatic bus-off recovery */
+#define CAN_BEE_RECOVERY_POLL K_MSEC(10)
+
+/*
+ * The CAN HAL lacks a few accessors the driver needs. The register layout is
+ * identical across Bee SoC series, so they are implemented here directly.
+ */
+#define CAN_CTL_BUS_ON_REQ		BIT(1)
+#define CAN_ERR_CNT_STS_TEC_MASK	GENMASK(8, 0)
+#define CAN_ERR_CNT_STS_REC_MASK	GENMASK(24, 16)
+#define CAN_ERR_CNT_STS_BUS_OFF		BIT(29)
+#define CAN_RAM_CMD_ACC_NUM_MASK	GENMASK(7, 0)
+#define CAN_RAM_CMD_START		BIT(31)
+
+/*
+ * On entering bus-off the controller sets the bus-off flag and clears the
+ * error-passive flag about 30 us before bus_on_state drops, so check both.
+ */
+static inline bool can_bee_is_bus_off(CAN_TypeDef *can)
+{
+	return (can->CAN_ERR_CNT_STS & CAN_ERR_CNT_STS_BUS_OFF) != 0U ||
+	       BEE_CAN_GET_BUS_STATE(can) != CAN_BUS_STATE_ON;
+}
+
+/*
+ * The controller clears bus_on_req on bus-off and stays bus-off until it is
+ * set again, which CAN_Cmd(ENABLE) does. That starts the recovery: once the
+ * controller has seen 128 occurrences of 11 recessive bits it resets both
+ * error counters and rejoins the bus, and bus_on_state turns on.
+ */
+static inline bool can_bee_bus_on_requested(CAN_TypeDef *can)
+{
+	return (can->CAN_CTL & CAN_CTL_BUS_ON_REQ) != 0U;
+}
+
+static inline uint8_t can_bee_get_tx_err_cnt(CAN_TypeDef *can)
+{
+	return MIN(FIELD_GET(CAN_ERR_CNT_STS_TEC_MASK, can->CAN_ERR_CNT_STS), UINT8_MAX);
+}
+
+static inline uint8_t can_bee_get_rx_err_cnt(CAN_TypeDef *can)
+{
+	return MIN(FIELD_GET(CAN_ERR_CNT_STS_REC_MASK, can->CAN_ERR_CNT_STS), UINT8_MAX);
+}
 
 struct can_bee_mb_tx_data {
 	uint8_t idx;
@@ -116,8 +157,10 @@ struct can_bee_mb_rx_data {
 
 struct can_bee_data {
 	struct can_driver_data common;
+	const struct device *dev;
 	struct k_mutex inst_mutex;
 	struct k_sem tx_int_sem;
+	struct k_work_delayable recovery_work;
 	CAN_InitTypeDef init_struct;
 	struct can_bee_mb_tx_data tx_mb_list[CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM];
 	struct can_bee_mb_rx_data rx_mb_list[CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM];
@@ -137,6 +180,13 @@ static void can_bee_wait_ram_state(CAN_TypeDef *can)
 {
 	WAIT_FOR(BEE_CAN_GET_RAM_STATE(can) == CAN_RAM_STATE_IDLE, 100000,
 		 k_busy_wait(1));
+}
+
+static void can_bee_disable_msg_buf(CAN_TypeDef *can, uint8_t msg_buf_id)
+{
+	/* Start a RAM access with can_ram_buffer_en cleared to release the buffer */
+	can->CAN_RAM_CMD = CAN_RAM_CMD_START | FIELD_PREP(CAN_RAM_CMD_ACC_NUM_MASK, msg_buf_id);
+	can_bee_wait_ram_state(can);
 }
 
 static int can_bee_check_bus_on(CAN_TypeDef *can, uint32_t timeout)
@@ -173,6 +223,22 @@ static void can_bee_tx_complete_with_status(const struct device *dev, int mb_lis
 	}
 }
 
+/*
+ * A TX request survives bus-off, so the controller would resend the frame once
+ * back on the bus. Release every TX buffer and fail the frames still queued.
+ * Called with the CAN interrupts disabled, or from the ISR.
+ */
+static void can_bee_tx_abort_all(const struct device *dev, int status)
+{
+	const struct can_bee_config *cfg = dev->config;
+	struct can_bee_data *data = dev->data;
+
+	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
+		can_bee_disable_msg_buf(cfg->can, data->tx_mb_list[i].idx);
+		can_bee_tx_complete_with_status(dev, i, status);
+	}
+}
+
 static void can_bee_rx_complete(const struct device *dev, int mb_list_idx)
 {
 	const struct can_bee_config *cfg = dev->config;
@@ -194,6 +260,10 @@ static void can_bee_rx_complete(const struct device *dev, int mb_list_idx)
 	BEE_CAN_GET_MSG_BUF_INFO(can, mb->idx, &mb_info);
 	BEE_CAN_GET_RAM_DATA(can, mb_info.data_length, frame.data);
 
+	/* Reading the frame out releases the buffer, so re-arm it for the next frame */
+	BEE_CAN_SET_MSG_BUF_RX_MODE(can, &mb->rx_frame_type);
+	can_bee_wait_ram_state(can);
+
 	frame.dlc = mb_info.data_length;
 	frame.flags =
 		(mb_info.rtr_bit ? CAN_FRAME_RTR : 0U) | (mb_info.ide_bit ? CAN_FRAME_IDE : 0U);
@@ -213,9 +283,14 @@ static void can_bee_rx_complete(const struct device *dev, int mb_list_idx)
 
 static int can_bee_get_capabilities(const struct device *dev, can_mode_t *cap)
 {
-	ARG_UNUSED(dev);
+	const struct can_bee_config *cfg = dev->config;
 
 	*cap = CAN_MODE_NORMAL | CAN_MODE_LOOPBACK | CAN_MODE_LISTENONLY | CAN_MODE_ONE_SHOT;
+
+	/* Bus-off recovery needs the pads, an instance without pinctrl can't leave bus-off */
+	if (IS_ENABLED(CONFIG_CAN_MANUAL_RECOVERY_MODE) && cfg->pcfg != NULL) {
+		*cap |= CAN_MODE_MANUAL_RECOVERY;
+	}
 
 	return 0;
 }
@@ -230,7 +305,7 @@ static int can_bee_get_state(const struct device *dev, enum can_state *state,
 	if (state != NULL) {
 		if (!data->common.started) {
 			*state = CAN_STATE_STOPPED;
-		} else if (BEE_CAN_GET_BUS_STATE(can) != CAN_BUS_STATE_ON) {
+		} else if (can_bee_is_bus_off(can)) {
 			*state = CAN_STATE_BUS_OFF;
 		} else if (BEE_CAN_GET_ERR_PASSIVE_STATUS(can)) {
 			*state = CAN_STATE_ERROR_PASSIVE;
@@ -242,8 +317,8 @@ static int can_bee_get_state(const struct device *dev, enum can_state *state,
 	}
 
 	if (err_cnt != NULL) {
-		err_cnt->tx_err_cnt = BEE_CAN_GET_TX_ERR_CNT(can);
-		err_cnt->rx_err_cnt = BEE_CAN_GET_RX_ERR_CNT(can);
+		err_cnt->tx_err_cnt = can_bee_get_tx_err_cnt(can);
+		err_cnt->rx_err_cnt = can_bee_get_rx_err_cnt(can);
 	}
 
 	return 0;
@@ -256,11 +331,18 @@ static void can_bee_update_state(const struct device *dev)
 	enum can_state state;
 	can_state_change_callback_t cb;
 	void *user_data;
+	unsigned int key;
+
+	/*
+	 * Both threads and the ISR report state changes, so read, compare and
+	 * report in one go to keep a change from being reported twice or out of order
+	 */
+	key = irq_lock();
 
 	can_bee_get_state(dev, &state, &err_cnt);
 
 	if (state == data->state) {
-		return;
+		goto unlock;
 	}
 
 	data->state = state;
@@ -270,6 +352,27 @@ static void can_bee_update_state(const struct device *dev)
 
 	if (cb != NULL) {
 		cb(dev, state, err_cnt, user_data);
+	}
+
+unlock:
+	irq_unlock(key);
+}
+
+static void can_bee_apply_rx_filters_locked(const struct device *dev)
+{
+	const struct can_bee_config *cfg = dev->config;
+	struct can_bee_data *data = dev->data;
+	__maybe_unused CAN_TypeDef *can = cfg->can;
+
+	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM; i++) {
+		if (!data->rx_mb_list[i].is_busy) {
+			continue;
+		}
+
+		BEE_CAN_SET_MSG_BUF_RX_MODE(can, &data->rx_mb_list[i].rx_frame_type);
+		can_bee_wait_ram_state(can);
+
+		BEE_CAN_MB_RX_INT_CONFIG(can, data->rx_mb_list[i].rx_frame_type.msg_buf_id, ENABLE);
 	}
 }
 
@@ -307,17 +410,7 @@ static int can_bee_start(const struct device *dev)
 		goto disable_ctrl;
 	}
 
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM; i++) {
-		if (!data->rx_mb_list[i].is_busy) {
-			continue;
-		}
-
-		BEE_CAN_SET_MSG_BUF_RX_MODE(can, &data->rx_mb_list[i].rx_frame_type);
-		can_bee_wait_ram_state(can);
-
-		BEE_CAN_MB_RX_INT_CONFIG(can,
-					 data->rx_mb_list[i].rx_frame_type.msg_buf_id, ENABLE);
-	}
+	can_bee_apply_rx_filters_locked(dev);
 
 	BEE_CAN_INT_CONFIG(can,
 			   (CAN_BUS_OFF_INT | CAN_ERROR_INT | CAN_RX_INT | CAN_TX_INT), ENABLE);
@@ -361,21 +454,20 @@ static int can_bee_stop(const struct device *dev)
 	BEE_CAN_INT_CONFIG(can,
 			   (CAN_BUS_OFF_INT | CAN_ERROR_INT | CAN_RX_INT | CAN_TX_INT), DISABLE);
 
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM; i++) {
-		CANRxFrame_TypeDef rx_frame_type = {0};
+	/* A handler already running sees the controller stopped and bails out */
+	(void)k_work_cancel_delayable(&data->recovery_work);
 
+	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM; i++) {
 		if (!data->rx_mb_list[i].is_busy) {
 			continue;
 		}
 
-		rx_frame_type.msg_buf_id = data->rx_mb_list[i].idx;
-		rx_frame_type.rx_msg_buf_enable = false;
-
-		BEE_CAN_SET_MSG_BUF_RX_MODE(can, &rx_frame_type);
-		can_bee_wait_ram_state(can);
+		can_bee_disable_msg_buf(can, data->rx_mb_list[i].idx);
 
 		BEE_CAN_MB_RX_INT_CONFIG(can, data->rx_mb_list[i].idx, DISABLE);
 	}
+
+	can_bee_tx_abort_all(dev, -ENETDOWN);
 
 	BEE_CAN_CMD(can, DISABLE);
 
@@ -471,6 +563,90 @@ unlock:
 	return ret;
 }
 
+#ifdef CONFIG_CAN_MANUAL_RECOVERY_MODE
+static int can_bee_recover(const struct device *dev, k_timeout_t timeout)
+{
+	const struct can_bee_config *cfg = dev->config;
+	struct can_bee_data *data = dev->data;
+	__maybe_unused CAN_TypeDef *can = cfg->can;
+	k_timepoint_t end = sys_timepoint_calc(timeout);
+	int ret = 0;
+
+	if (cfg->pcfg == NULL) {
+		return -ENOSYS;
+	}
+
+	k_mutex_lock(&data->inst_mutex, K_FOREVER);
+
+	if (!data->common.started) {
+		ret = -ENETDOWN;
+		goto unlock;
+	}
+
+	if ((data->common.mode & CAN_MODE_MANUAL_RECOVERY) == 0U) {
+		ret = -ENOTSUP;
+		goto unlock;
+	}
+
+	if (!can_bee_is_bus_off(can)) {
+		goto unlock;
+	}
+
+	BEE_CAN_INT_CONFIG(can,
+			   (CAN_BUS_OFF_INT | CAN_ERROR_INT | CAN_RX_INT | CAN_TX_INT), DISABLE);
+
+	/*
+	 * Release the TX buffers in case the bus-off interrupt is still pending.
+	 * Don't toggle can_en to recover: disabling the controller clears both
+	 * error counters and it then rejoins at once, skipping the recovery
+	 * sequence the CAN protocol requires.
+	 */
+	can_bee_tx_abort_all(dev, -ENETUNREACH);
+	BEE_CAN_CMD(can, ENABLE);
+
+	while (can_bee_is_bus_off(can)) {
+		if (sys_timepoint_expired(end)) {
+			ret = -EAGAIN;
+			break;
+		}
+
+		k_msleep(1);
+	}
+
+	/*
+	 * The bus-off flag clears when the recovery sequence completes, about
+	 * 300 us before bus_on_state turns on, so let a recovery that has just
+	 * completed finish. Otherwise clear bus_on_req, which aborts the
+	 * recovery: the controller stays bus-off and the next call starts the
+	 * recovery sequence over.
+	 */
+	if (ret == -EAGAIN) {
+		if ((can->CAN_ERR_CNT_STS & CAN_ERR_CNT_STS_BUS_OFF) == 0U &&
+		    WAIT_FOR(!can_bee_is_bus_off(can), 1000, k_busy_wait(1))) {
+			ret = 0;
+		} else {
+			can->CAN_CTL &= ~CAN_CTL_BUS_ON_REQ;
+		}
+	}
+
+	/*
+	 * Report error-active before a new bus-off can fire, or the ISR would see
+	 * the stale bus-off state and drop the callback for that new bus-off
+	 */
+	can_bee_update_state(dev);
+
+	BEE_CAN_INT_CONFIG(can,
+			   (CAN_BUS_OFF_INT | CAN_ERROR_INT | CAN_RX_INT | CAN_TX_INT), ENABLE);
+
+unlock:
+	k_mutex_unlock(&data->inst_mutex);
+
+	can_bee_update_state(dev);
+
+	return ret;
+}
+#endif /* CONFIG_CAN_MANUAL_RECOVERY_MODE */
+
 static int can_bee_request_message_buffer_locked(const struct device *dev, bool is_tx)
 {
 	struct can_bee_data *data = dev->data;
@@ -505,6 +681,7 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 	struct can_bee_mb_tx_data *mb;
 	CANTxFrame_TypeDef tx_frame_type;
 	CANError_TypeDef tx_error;
+	unsigned int key;
 	int mb_list_idx;
 	int ret = 0;
 
@@ -543,12 +720,6 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 		goto fail;
 	}
 
-	if (BEE_CAN_GET_BUS_STATE(can) != CAN_BUS_STATE_ON) {
-		LOG_ERR("CAN bus off");
-		ret = -ENETUNREACH;
-		goto fail;
-	}
-
 	mb_list_idx = can_bee_request_message_buffer_locked(dev, true);
 	if (mb_list_idx < 0) {
 		LOG_ERR("There is no free CAN TX message buffer");
@@ -574,10 +745,26 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 	tx_frame_type.msg_buf_id = mb->idx;
 	tx_frame_type.auto_reply_bit = DISABLE;
 
+	/*
+	 * The bus-off ISR releases every TX buffer, so check for bus-off and
+	 * queue the frame with the ISR held off: a frame is then either refused
+	 * or failed by the ISR, never left queued in bus-off. This also keeps
+	 * the ISR from using the RAM access registers halfway through.
+	 */
+	key = irq_lock();
+
+	if (can_bee_is_bus_off(can)) {
+		irq_unlock(key);
+		LOG_ERR("CAN bus off");
+		ret = -ENETUNREACH;
+		goto fail;
+	}
+
 	tx_error = BEE_CAN_SET_MSG_BUF_TX_MODE(can, &tx_frame_type, frame->data, frame->dlc);
 	can_bee_wait_ram_state(can);
 
 	if (tx_error != CAN_NO_ERR) {
+		irq_unlock(key);
 		LOG_ERR("Failed to configure CAN TX mailbox");
 		ret = -EIO;
 		goto fail;
@@ -589,6 +776,8 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 	mb->is_busy = true;
 
 	BEE_CAN_MB_TX_INT_CONFIG(can, tx_frame_type.msg_buf_id, ENABLE);
+
+	irq_unlock(key);
 
 	k_mutex_unlock(&data->inst_mutex);
 
@@ -610,6 +799,7 @@ static int can_bee_add_rx_filter(const struct device *dev, can_rx_callback_t cal
 	__maybe_unused CAN_TypeDef *can = cfg->can;
 	CANRxFrame_TypeDef rx_frame_type = {0};
 	CANError_TypeDef rx_error;
+	unsigned int key;
 	int mb_list_idx;
 
 	LOG_DBG("[%s] filter->id=0x%x, filter->flags=0x%x, filter->mask=0x%x", __func__, filter->id,
@@ -687,8 +877,11 @@ static int can_bee_add_rx_filter(const struct device *dev, can_rx_callback_t cal
 	rx_frame_type.rx_msg_buf_enable = true;
 
 	if (data->common.started) {
+		/* The ISR uses the RAM access registers too */
+		key = irq_lock();
 		rx_error = BEE_CAN_SET_MSG_BUF_RX_MODE(can, &rx_frame_type);
 		can_bee_wait_ram_state(can);
+		irq_unlock(key);
 
 		if (rx_error != CAN_NO_ERR) {
 			mb_list_idx = -EIO;
@@ -714,7 +907,7 @@ static void can_bee_remove_rx_filter(const struct device *dev, int mb_list_idx)
 	const struct can_bee_config *cfg = dev->config;
 	struct can_bee_data *data = dev->data;
 	__maybe_unused CAN_TypeDef *can = cfg->can;
-	CANRxFrame_TypeDef rx_frame_type = {0};
+	unsigned int key;
 
 	if (mb_list_idx < 0 || mb_list_idx >= CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM) {
 		return;
@@ -726,18 +919,21 @@ static void can_bee_remove_rx_filter(const struct device *dev, int mb_list_idx)
 		goto unlock;
 	}
 
-	rx_frame_type.msg_buf_id = data->rx_mb_list[mb_list_idx].idx;
-	rx_frame_type.rx_msg_buf_enable = false;
+	/* The RX ISR re-arms busy buffers, so release it before disabling */
+	key = irq_lock();
+	data->rx_mb_list[mb_list_idx].rx_callback = NULL;
+	data->rx_mb_list[mb_list_idx].user_data = NULL;
+	data->rx_mb_list[mb_list_idx].is_busy = false;
+	irq_unlock(key);
+
 	if (data->common.started) {
-		BEE_CAN_SET_MSG_BUF_RX_MODE(can, &rx_frame_type);
-		can_bee_wait_ram_state(can);
+		key = irq_lock();
+		can_bee_disable_msg_buf(can, data->rx_mb_list[mb_list_idx].idx);
+		irq_unlock(key);
 
 		BEE_CAN_MB_RX_INT_CONFIG(can, data->rx_mb_list[mb_list_idx].idx, DISABLE);
 	}
 
-	data->rx_mb_list[mb_list_idx].rx_callback = NULL;
-	data->rx_mb_list[mb_list_idx].user_data = NULL;
-	data->rx_mb_list[mb_list_idx].is_busy = false;
 	memset(&data->rx_mb_list[mb_list_idx].rx_frame_type, 0,
 	       sizeof(data->rx_mb_list[mb_list_idx].rx_frame_type));
 
@@ -819,14 +1015,22 @@ static inline void can_bee_handle_bus_off(const struct device *dev)
 
 	BEE_CAN_CLEAR_INT_PENDING_BIT(can, CAN_BUS_OFF_INT_FLAG);
 
-	for (uint8_t mb_list_idx = 0; mb_list_idx < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM;
-	     mb_list_idx++) {
-		data->tx_mb_list[mb_list_idx].status = -ENETUNREACH;
-		can_bee_tx_complete_with_status(dev, mb_list_idx,
-						data->tx_mb_list[mb_list_idx].status);
+	can_bee_tx_abort_all(dev, -ENETUNREACH);
+
+	/* In manual recovery mode can_recover() starts the recovery instead */
+	if ((data->common.mode & CAN_MODE_MANUAL_RECOVERY) != 0U) {
+		return;
 	}
 
-	can_bee_update_state(dev);
+	/*
+	 * bus_on_req is cleared shortly after the bus-off flag is set, so wait
+	 * for that or setting it again would be lost. Rejoining the bus raises
+	 * no interrupt, so the recovery work polls for it.
+	 */
+	(void)WAIT_FOR(!can_bee_bus_on_requested(can), 1000, k_busy_wait(1));
+	BEE_CAN_CMD(can, ENABLE);
+
+	k_work_reschedule(&data->recovery_work, CAN_BEE_RECOVERY_POLL);
 }
 
 static inline void can_bee_handle_tx_error(const struct device *dev)
@@ -840,9 +1044,18 @@ static inline void can_bee_handle_tx_error(const struct device *dev)
 
 		for (uint8_t mb_list_idx = 0; mb_list_idx < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM;
 		     mb_list_idx++) {
-			if (BEE_CAN_GET_MB_TX_ERR_FLAG(can, data->tx_mb_list[mb_list_idx].idx)) {
-				BEE_CAN_CLEAR_MB_TX_ERR_FLAG(can,
-							     data->tx_mb_list[mb_list_idx].idx);
+			if (!BEE_CAN_GET_MB_TX_ERR_FLAG(can, data->tx_mb_list[mb_list_idx].idx)) {
+				continue;
+			}
+
+			BEE_CAN_CLEAR_MB_TX_ERR_FLAG(can, data->tx_mb_list[mb_list_idx].idx);
+
+			/*
+			 * With automatic retransmission the controller keeps resending
+			 * the frame until it is sent or the node goes bus-off, so only
+			 * one-shot mode ends the transmission here.
+			 */
+			if ((data->common.mode & CAN_MODE_ONE_SHOT) != 0U) {
 				data->tx_mb_list[mb_list_idx].status = -EIO;
 				can_bee_tx_complete_with_status(
 					dev, mb_list_idx, data->tx_mb_list[mb_list_idx].status);
@@ -867,8 +1080,6 @@ static inline void can_bee_handle_error(const struct device *dev)
 #ifdef CONFIG_CAN_STATS
 	can_bee_handle_error_stats(dev);
 #endif /* CONFIG_CAN_STATS */
-
-	can_bee_update_state(dev);
 }
 
 static inline void can_bee_handle_rx(const struct device *dev)
@@ -926,6 +1137,57 @@ static inline void can_bee_isr(const struct device *dev)
 	if (BEE_CAN_GET_INT_STATUS(can, CAN_TX_INT_FLAG)) {
 		can_bee_handle_tx(dev);
 	}
+
+	can_bee_update_state(dev);
+}
+
+/*
+ * Waits for the automatic recovery started by the bus-off interrupt to
+ * complete and reports error-active then, as rejoining the bus raises no
+ * interrupt.
+ */
+static void can_bee_recovery_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct can_bee_data *data = CONTAINER_OF(dwork, struct can_bee_data, recovery_work);
+	const struct device *dev = data->dev;
+	const struct can_bee_config *cfg = dev->config;
+	__maybe_unused CAN_TypeDef *can = cfg->can;
+	unsigned int key;
+
+	/* Don't block the system work queue on an API call in progress */
+	if (k_mutex_lock(&data->inst_mutex, K_NO_WAIT) != 0) {
+		k_work_schedule(dwork, CAN_BEE_RECOVERY_POLL);
+		return;
+	}
+
+	/*
+	 * Being canceled while waiting for the mutex reschedules the work, so
+	 * the controller may have been stopped or even restarted in another mode
+	 */
+	if (!data->common.started || (data->common.mode & CAN_MODE_MANUAL_RECOVERY) != 0U) {
+		goto unlock;
+	}
+
+	if (can_bee_is_bus_off(can)) {
+		/*
+		 * The bus-off interrupt failed to request bus-on, so do it here,
+		 * unless the interrupt is pending for another bus-off
+		 */
+		key = irq_lock();
+		if (!can_bee_bus_on_requested(can) &&
+		    !BEE_CAN_GET_INT_STATUS(can, CAN_BUS_OFF_INT_FLAG)) {
+			BEE_CAN_CMD(can, ENABLE);
+		}
+		irq_unlock(key);
+
+		k_work_schedule(dwork, CAN_BEE_RECOVERY_POLL);
+	}
+
+unlock:
+	k_mutex_unlock(&data->inst_mutex);
+
+	can_bee_update_state(dev);
 }
 
 static int can_bee_init(const struct device *dev)
@@ -937,9 +1199,11 @@ static int can_bee_init(const struct device *dev)
 	CAN_InitTypeDef *init_struct = &data->init_struct;
 	int ret;
 
+	data->dev = dev;
 	k_mutex_init(&data->inst_mutex);
 	k_sem_init(&data->tx_int_sem, CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM,
 		   CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM);
+	k_work_init_delayable(&data->recovery_work, can_bee_recovery_handler);
 
 	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
 		data->tx_mb_list[i].idx = i;
@@ -1011,6 +1275,9 @@ static DEVICE_API(can, can_bee_driver_api) = {
 	.add_rx_filter = can_bee_add_rx_filter,
 	.remove_rx_filter = can_bee_remove_rx_filter,
 	.get_state = can_bee_get_state,
+#ifdef CONFIG_CAN_MANUAL_RECOVERY_MODE
+	.recover = can_bee_recover,
+#endif /* CONFIG_CAN_MANUAL_RECOVERY_MODE */
 	.set_state_change_callback = can_bee_set_state_change_callback,
 	.get_core_clock = can_bee_get_core_clock,
 	.get_max_filters = can_bee_get_max_filters,
