@@ -42,6 +42,20 @@ config CORTEX_M_SYSTICK_64BIT_CYCLE_COUNTER
 	  This is set to y by default when the hardware clock is fast enough
 	  to wrap sys_clock_cycle_get_32() in about a minute or less.
 
+config CORTEX_M_SYSTICK_COUNTFLAG_SET_TWICE
+	bool "SysTick sets COUNTFLAG at both VAL 1 and VAL 0"
+	depends on CORTEX_M_SYSTICK
+	help
+	  Work around SysTick implementations that set COUNTFLAG when VAL
+	  reaches 1 and again when it reaches 0, instead of only on the 1 -> 0
+	  transition as the Arm architecture specifies. Reading CTRL between
+	  the two sets makes the driver count one wrap twice, so uptime runs
+	  ahead and can later step backwards.
+
+	  When enabled, elapsed() waits for the counter to reload before it
+	  reads CTRL, which can busy-wait up to about 3 SysTick cycles, and the
+	  minimum LOAD is raised so that the wait always terminates.
+
 if CORTEX_M_SYSTICK
 
 # Deprecated SysTick-specific Kconfig symbols.
