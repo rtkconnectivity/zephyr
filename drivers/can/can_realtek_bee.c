@@ -145,6 +145,11 @@ struct can_bee_mb_tx_data {
 	int status;
 	can_tx_callback_t tx_callback;
 	void *user_data;
+#if defined(CONFIG_SOC_SERIES_RTL87X2G)
+	/* Queued in software */
+	bool is_pending;
+	struct can_frame frame;
+#endif
 };
 
 struct can_bee_mb_rx_data {
@@ -213,6 +218,9 @@ static void can_bee_tx_complete_with_status(const struct device *dev, int mb_lis
 
 	mb->status = status;
 	mb->is_busy = false;
+#if defined(CONFIG_SOC_SERIES_RTL87X2G)
+	mb->is_pending = false;
+#endif
 	mb->tx_callback = NULL;
 	mb->user_data = NULL;
 
@@ -672,6 +680,87 @@ static int can_bee_request_message_buffer_locked(const struct device *dev, bool 
 	return -EAGAIN;
 }
 
+/* Called with IRQs locked or from the ISR */
+static int can_bee_tx_write(const struct device *dev, uint8_t msg_buf_id,
+			    const struct can_frame *frame)
+{
+	const struct can_bee_config *cfg = dev->config;
+	__maybe_unused CAN_TypeDef *can = cfg->can;
+	CANTxFrame_TypeDef tx_frame_type;
+	CANError_TypeDef tx_error;
+
+	if ((frame->flags & CAN_FRAME_IDE) != 0U) {
+		tx_frame_type.frame_type =
+			(frame->flags & CAN_FRAME_RTR) ? CAN_EXT_REMOTE_FRAME : CAN_EXT_DATA_FRAME;
+		tx_frame_type.standard_frame_id =
+			(frame->id >> CAN_STD_FRAME_ID_POS) & CAN_STAND_FRAME_ID_MAX_VALUE;
+		tx_frame_type.extend_frame_id = frame->id & CAN_EXTEND_FRAME_ID_MAX_VALUE;
+	} else {
+		tx_frame_type.frame_type =
+			(frame->flags & CAN_FRAME_RTR) ? CAN_STD_REMOTE_FRAME : CAN_STD_DATA_FRAME;
+		tx_frame_type.standard_frame_id = frame->id & CAN_STAND_FRAME_ID_MAX_VALUE;
+		tx_frame_type.extend_frame_id = 0;
+	}
+
+	tx_frame_type.msg_buf_id = msg_buf_id;
+	tx_frame_type.auto_reply_bit = DISABLE;
+
+	tx_error = BEE_CAN_SET_MSG_BUF_TX_MODE(can, &tx_frame_type, frame->data, frame->dlc);
+	can_bee_wait_ram_state(can);
+
+	if (tx_error != CAN_NO_ERR) {
+		return -EIO;
+	}
+
+	BEE_CAN_MB_TX_INT_CONFIG(can, msg_buf_id, ENABLE);
+
+	return 0;
+}
+
+#if defined(CONFIG_SOC_SERIES_RTL87X2G)
+/*
+ * RTL87X2G: a buffer RAM access near the end of a transmission can leave the
+ * TX request set and resend the frame, so only one TX buffer is in hardware.
+ */
+static bool can_bee_tx_in_progress(struct can_bee_data *data)
+{
+	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
+		if (data->tx_mb_list[i].is_busy && !data->tx_mb_list[i].is_pending) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* Called from the ISR */
+static void can_bee_tx_write_next(const struct device *dev)
+{
+	struct can_bee_data *data = dev->data;
+
+	if (can_bee_tx_in_progress(data)) {
+		return;
+	}
+
+	/* Lowest buffer first */
+	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
+		struct can_bee_mb_tx_data *mb = &data->tx_mb_list[i];
+
+		if (!mb->is_pending) {
+			continue;
+		}
+
+		mb->is_pending = false;
+
+		if (can_bee_tx_write(dev, mb->idx, &mb->frame) == 0) {
+			return;
+		}
+
+		can_bee_tx_complete_with_status(dev, i, -EIO);
+	}
+}
+#endif /* CONFIG_SOC_SERIES_RTL87X2G */
+
 static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 			k_timeout_t timeout, can_tx_callback_t callback, void *user_data)
 {
@@ -679,8 +768,7 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 	struct can_bee_data *data = dev->data;
 	__maybe_unused CAN_TypeDef *can = cfg->can;
 	struct can_bee_mb_tx_data *mb;
-	CANTxFrame_TypeDef tx_frame_type;
-	CANError_TypeDef tx_error;
+	bool queued = false;
 	unsigned int key;
 	int mb_list_idx;
 	int ret = 0;
@@ -729,22 +817,6 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 
 	mb = &data->tx_mb_list[mb_list_idx];
 
-	if ((frame->flags & CAN_FRAME_IDE) != 0U) {
-		tx_frame_type.frame_type =
-			(frame->flags & CAN_FRAME_RTR) ? CAN_EXT_REMOTE_FRAME : CAN_EXT_DATA_FRAME;
-		tx_frame_type.standard_frame_id =
-			(frame->id >> CAN_STD_FRAME_ID_POS) & CAN_STAND_FRAME_ID_MAX_VALUE;
-		tx_frame_type.extend_frame_id = frame->id & CAN_EXTEND_FRAME_ID_MAX_VALUE;
-	} else {
-		tx_frame_type.frame_type =
-			(frame->flags & CAN_FRAME_RTR) ? CAN_STD_REMOTE_FRAME : CAN_STD_DATA_FRAME;
-		tx_frame_type.standard_frame_id = frame->id & CAN_STAND_FRAME_ID_MAX_VALUE;
-		tx_frame_type.extend_frame_id = 0;
-	}
-
-	tx_frame_type.msg_buf_id = mb->idx;
-	tx_frame_type.auto_reply_bit = DISABLE;
-
 	/*
 	 * The bus-off ISR releases every TX buffer, so check for bus-off and
 	 * queue the frame with the ISR held off: a frame is then either refused
@@ -760,10 +832,16 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 		goto fail;
 	}
 
-	tx_error = BEE_CAN_SET_MSG_BUF_TX_MODE(can, &tx_frame_type, frame->data, frame->dlc);
-	can_bee_wait_ram_state(can);
+#if defined(CONFIG_SOC_SERIES_RTL87X2G)
+	/* Written later by the ISR */
+	queued = can_bee_tx_in_progress(data);
+	mb->is_pending = queued;
+	if (queued) {
+		mb->frame = *frame;
+	}
+#endif
 
-	if (tx_error != CAN_NO_ERR) {
+	if (!queued && can_bee_tx_write(dev, mb->idx, frame) != 0) {
 		irq_unlock(key);
 		LOG_ERR("Failed to configure CAN TX mailbox");
 		ret = -EIO;
@@ -774,8 +852,6 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 	mb->user_data = user_data;
 	mb->status = 0;
 	mb->is_busy = true;
-
-	BEE_CAN_MB_TX_INT_CONFIG(can, tx_frame_type.msg_buf_id, ENABLE);
 
 	irq_unlock(key);
 
@@ -1111,6 +1187,12 @@ static inline void can_bee_handle_tx(const struct device *dev)
 	     mb_list_idx++) {
 		if (BEE_CAN_GET_MB_TX_DONE_FLAG(can, data->tx_mb_list[mb_list_idx].idx)) {
 			BEE_CAN_CLEAR_MB_TX_DONE_FLAG(can, data->tx_mb_list[mb_list_idx].idx);
+#if defined(CONFIG_SOC_SERIES_RTL87X2G)
+			/* Release a TX request left set */
+			if (CAN_GetMBnStatusTxReqFlag(data->tx_mb_list[mb_list_idx].idx) == SET) {
+				can_bee_disable_msg_buf(can, data->tx_mb_list[mb_list_idx].idx);
+			}
+#endif
 			can_bee_tx_complete_with_status(dev, mb_list_idx,
 							data->tx_mb_list[mb_list_idx].status);
 		}
@@ -1137,6 +1219,11 @@ static inline void can_bee_isr(const struct device *dev)
 	if (BEE_CAN_GET_INT_STATUS(can, CAN_TX_INT_FLAG)) {
 		can_bee_handle_tx(dev);
 	}
+
+#if defined(CONFIG_SOC_SERIES_RTL87X2G)
+	/* Write the next queued frame */
+	can_bee_tx_write_next(dev);
+#endif
 
 	can_bee_update_state(dev);
 }
