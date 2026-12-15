@@ -77,6 +77,15 @@ extern unsigned int z_clock_hw_cycles_per_sec;
  */
 #define SYSTICK_MIN_DELAY_US 10U
 
+#if defined(CONFIG_CORTEX_M_SYSTICK_COUNTFLAG_SET_TWICE)
+/* While VAL <= this value COUNTFLAG may be set for a wrap that has not
+ * completed yet (VAL 1 -> 0 sets it a second time).
+ */
+#define SYSTICK_COUNTFLAG_RACE_VAL 2U
+/* LOAD must leave VAL values above the race window to wait for. */
+#define SYSTICK_COUNTFLAG_WORKAROUND_MIN_LOAD (SYSTICK_COUNTFLAG_RACE_VAL + 3U)
+#endif
+
 static inline uint32_t systick_min_delay(void)
 {
 	uint32_t override_cyc =
@@ -88,7 +97,16 @@ static inline uint32_t systick_min_delay(void)
 	 * of zero stops the counter. This is the binding floor on a slow clock
 	 * (e.g. 32 kHz, where the 10 us budget rounds below it).
 	 */
-	return MAX(2U, cyc);
+	cyc = MAX(2U, cyc);
+
+#if defined(CONFIG_CORTEX_M_SYSTICK_COUNTFLAG_SET_TWICE)
+	/* elapsed() must be able to wait for VAL to leave {0, 1, 2} after a
+	 * reload, which needs a LOAD comfortably larger than that.
+	 */
+	cyc = MAX(SYSTICK_COUNTFLAG_WORKAROUND_MIN_LOAD, cyc);
+#endif
+
+	return cyc;
 }
 
 static struct k_spinlock lock;
@@ -356,6 +374,29 @@ uint64_t z_sys_clock_lpm_exit(void)
  */
 static uint32_t elapsed(void)
 {
+#if defined(CONFIG_CORTEX_M_SYSTICK_COUNTFLAG_SET_TWICE)
+	/* This SysTick sets COUNTFLAG both when VAL goes 2 -> 1 and when it
+	 * goes 1 -> 0, instead of only on 1 -> 0. If CTRL is read (which
+	 * clears COUNTFLAG) in between, the same wrap is counted twice: once
+	 * from the early flag and again from the late one on the next call.
+	 *
+	 * Wait until the counter has reloaded, so both sets have merged into
+	 * a single flag before CTRL is read below. This must happen before
+	 * the A/B/C reads, otherwise A, B and C can all land on VAL == 1 and
+	 * return a value a full LOAD too large. Skipped when the timer is
+	 * stopped (VAL would never change) or LOAD is too small to ever leave
+	 * the race window (min_delay keeps LOAD above it).
+	 *
+	 * Only VAL is touched here: reading CTRL would clear COUNTFLAG and
+	 * lose a wrap. last_load is the software shadow of the run state.
+	 */
+	if ((last_load != TIMER_STOPPED) &&
+	    (last_load > SYSTICK_COUNTFLAG_RACE_VAL + 1U)) {
+		while (SysTick->VAL <= SYSTICK_COUNTFLAG_RACE_VAL) {
+		}
+	}
+#endif
+
 	uint32_t val1 = SysTick->VAL;	/* A */
 	uint32_t ctrl = SysTick->CTRL;	/* B */
 	uint32_t val2 = SysTick->VAL;	/* C */
