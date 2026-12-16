@@ -268,10 +268,6 @@ static void can_bee_rx_complete(const struct device *dev, int mb_list_idx)
 	BEE_CAN_GET_MSG_BUF_INFO(can, mb->idx, &mb_info);
 	BEE_CAN_GET_RAM_DATA(can, mb_info.data_length, frame.data);
 
-	/* Reading the frame out releases the buffer, so re-arm it for the next frame */
-	BEE_CAN_SET_MSG_BUF_RX_MODE(can, &mb->rx_frame_type);
-	can_bee_wait_ram_state(can);
-
 	frame.dlc = mb_info.data_length;
 	frame.flags =
 		(mb_info.rtr_bit ? CAN_FRAME_RTR : 0U) | (mb_info.ide_bit ? CAN_FRAME_IDE : 0U);
@@ -995,7 +991,7 @@ static void can_bee_remove_rx_filter(const struct device *dev, int mb_list_idx)
 		goto unlock;
 	}
 
-	/* The RX ISR re-arms busy buffers, so release it before disabling */
+	/* Release it before disabling so the RX ISR skips it */
 	key = irq_lock();
 	data->rx_mb_list[mb_list_idx].rx_callback = NULL;
 	data->rx_mb_list[mb_list_idx].user_data = NULL;
