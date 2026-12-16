@@ -8,7 +8,7 @@ zephyr_library_sources(soc.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FAMILY_REALTEK_BEE_IMAGE_HEADER bee_image_header.c)
 
 zephyr_link_libraries_ifdef(CONFIG_BT
-  ${CMAKE_CURRENT_SOURCE_DIR}/librtl87x2j_btcontroller.a
+  ${CMAKE_CURRENT_SOURCE_DIR}/librtl87x2j_btcontroller_v0.1.2.a
 )
 
 zephyr_link_libraries(
