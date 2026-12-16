@@ -60,8 +60,10 @@ LOG_MODULE_REGISTER(can_bee, CONFIG_CAN_LOG_LEVEL);
 #define BEE_CAN_CLEAR_MB_TX_DONE_FLAG(can, ...)		CAN_ClearMBnTxDoneFlag(__VA_ARGS__)
 #define BEE_CAN_GET_MB_TX_ERR_FLAG(can, ...)		CAN_GetMBnTxErrorFlag(__VA_ARGS__)
 #define BEE_CAN_CLEAR_MB_TX_ERR_FLAG(can, ...)		CAN_ClearMBnTxErrorFlag(__VA_ARGS__)
-#define BEE_CAN_GET_MB_RX_DONE_FLAG(can, ...)		CAN_GetMBnRxDoneFlag(__VA_ARGS__)
 #define BEE_CAN_CLEAR_MB_RX_DONE_FLAG(can, ...)		CAN_ClearMBnRxDoneFlag(__VA_ARGS__)
+#define BEE_CAN_GET_MB_TX_REQ_FLAG(can, ...)		CAN_GetMBnStatusTxReqFlag(__VA_ARGS__)
+#define BEE_CAN_GET_MB_TX_FINISH_FLAG(can, ...)		CAN_GetMBnStatusTxFinishFlag(__VA_ARGS__)
+#define BEE_CAN_GET_MB_RX_VALID_FLAG(can, ...)		CAN_GetMBnStatusRxValidFlag(__VA_ARGS__)
 
 #elif defined(CONFIG_SOC_SERIES_RTL87X2J)
 #define BEE_CAN_CMD(can, state)				CAN_Cmd(can, state)
@@ -89,8 +91,12 @@ LOG_MODULE_REGISTER(can_bee, CONFIG_CAN_LOG_LEVEL);
 #define BEE_CAN_CLEAR_MB_TX_DONE_FLAG(can, ...)		CAN_ClearMBnTxDoneFlag(can, __VA_ARGS__)
 #define BEE_CAN_GET_MB_TX_ERR_FLAG(can, ...)		CAN_GetMBnTxErrorFlag(can, __VA_ARGS__)
 #define BEE_CAN_CLEAR_MB_TX_ERR_FLAG(can, ...)		CAN_ClearMBnTxErrorFlag(can, __VA_ARGS__)
-#define BEE_CAN_GET_MB_RX_DONE_FLAG(can, ...)		CAN_GetMBnRxDoneFlag(can, __VA_ARGS__)
 #define BEE_CAN_CLEAR_MB_RX_DONE_FLAG(can, ...)		CAN_ClearMBnRxDoneFlag(can, __VA_ARGS__)
+#define BEE_CAN_GET_MB_TX_REQ_FLAG(can, ...)		CAN_GetMBnStatusTxReqFlag(can, __VA_ARGS__)
+#define BEE_CAN_GET_MB_TX_FINISH_FLAG(can, ...)                                                    \
+	CAN_GetMBnStatusTxFinishFlag(can, __VA_ARGS__)
+#define BEE_CAN_GET_MB_RX_VALID_FLAG(can, ...)                                                     \
+	CAN_GetMBnStatusRxValidFlag(can, __VA_ARGS__)
 
 #endif
 
@@ -1164,11 +1170,26 @@ static inline void can_bee_handle_rx(const struct device *dev)
 
 	for (uint8_t mb_list_idx = 0; mb_list_idx < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM;
 	     mb_list_idx++) {
-		if (BEE_CAN_GET_MB_RX_DONE_FLAG(can, data->rx_mb_list[mb_list_idx].idx)) {
+		/* RX done can be missed, check the valid flag */
+		if (BEE_CAN_GET_MB_RX_VALID_FLAG(can, data->rx_mb_list[mb_list_idx].idx) == SET) {
 			BEE_CAN_CLEAR_MB_RX_DONE_FLAG(can, data->rx_mb_list[mb_list_idx].idx);
 			can_bee_rx_complete(dev, mb_list_idx);
 		}
 	}
+}
+
+/* The buffer status keeps the TX finished state until the buffer is written again */
+static bool can_bee_tx_finished(CAN_TypeDef *can, const struct can_bee_mb_tx_data *mb)
+{
+#if defined(CONFIG_SOC_SERIES_RTL87X2G)
+	/* Not written yet, the status is from the previous frame */
+	if (mb->is_pending) {
+		return false;
+	}
+#endif
+
+	return mb->is_busy && BEE_CAN_GET_MB_TX_REQ_FLAG(can, mb->idx) == RESET &&
+	       BEE_CAN_GET_MB_TX_FINISH_FLAG(can, mb->idx) == SET;
 }
 
 static inline void can_bee_handle_tx(const struct device *dev)
@@ -1181,7 +1202,9 @@ static inline void can_bee_handle_tx(const struct device *dev)
 
 	for (uint8_t mb_list_idx = 0; mb_list_idx < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM;
 	     mb_list_idx++) {
-		if (BEE_CAN_GET_MB_TX_DONE_FLAG(can, data->tx_mb_list[mb_list_idx].idx)) {
+		/* TX done can be missed, check the buffer status too */
+		if (BEE_CAN_GET_MB_TX_DONE_FLAG(can, data->tx_mb_list[mb_list_idx].idx) ||
+		    can_bee_tx_finished(can, &data->tx_mb_list[mb_list_idx])) {
 			BEE_CAN_CLEAR_MB_TX_DONE_FLAG(can, data->tx_mb_list[mb_list_idx].idx);
 #if defined(CONFIG_SOC_SERIES_RTL87X2G)
 			/* Release a TX request left set */
