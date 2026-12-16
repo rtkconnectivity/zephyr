@@ -97,6 +97,10 @@ void soc_late_init_hook(void)
 #ifndef CONFIG_MCUBOOT
 	rtl87x2j_platform_late_init();
 #endif
+#ifdef CONFIG_SOC_RTL87X2J_BT_PM_BRIDGE
+	/* After platform init, which may reset the pointer; before low_stack_init() */
+	rtl87x2j_bt_pm_bridge_init();
+#endif
 #ifdef CONFIG_BT
 	rtl87x2j_btcontroller_init();
 #endif
