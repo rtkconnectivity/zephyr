@@ -61,6 +61,14 @@ static void core_wdt_bee_isr(const struct device *dev)
 	struct core_wdt_bee_data *data = dev->data;
 
 	WDT_Disable();
+#ifdef CONFIG_SOC_SERIES_RTL87X2J
+	/* HW overrides W1C while the counter is at its limit, so the pending
+	 * timeout flag needs a separate clear after the WDT is disabled.
+	 * WDT_ClearINTPendingBit() does that, and since the WDT is already
+	 * disabled it does not re-enable it.
+	 */
+	WDT_ClearINTPendingBit();
+#endif
 
 	if (data->callback) {
 		data->callback(dev, 0);
