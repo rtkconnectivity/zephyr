@@ -24,6 +24,8 @@ struct rtl87x2g_802154_rx_frame {
 	int8_t rssi; /* Last received frame RSSI value. */
 	bool ack_fpb; /* FPB value in ACK sent for the received frame. */
 	bool ack_seb; /* SEB value in ACK sent for the received frame. */
+	uint32_t ack_fc; /* Frame counter used in the secured ACK sent for this frame. */
+	uint8_t ack_keyid; /* Key index used in the secured ACK sent for this frame. */
 };
 
 struct rtl87x2g_802154_data {
