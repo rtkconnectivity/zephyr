@@ -29,3 +29,21 @@ properties:
       A value of 1 means the timestamp counter runs at the CAN source clock rate.
     min: 1
     max: 256
+
+  tx-msg-buf-num:
+    type: int
+    default: 6
+    description: |
+      Number of message buffers used for TX, at least 1.
+      TX and RX share the 16 message buffers of the controller, so
+      tx-msg-buf-num + rx-msg-buf-num must not exceed 16.
+
+  rx-msg-buf-num:
+    type: int
+    default: 10
+    description: |
+      Number of message buffers used for RX. Each one holds one RX filter for
+      a standard or extended ID, so this is also the maximum number of RX
+      filters.
+      TX and RX share the 16 message buffers of the controller, so
+      tx-msg-buf-num + rx-msg-buf-num must not exceed 16.

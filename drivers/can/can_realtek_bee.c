@@ -27,6 +27,9 @@ LOG_MODULE_REGISTER(can_bee, CONFIG_CAN_LOG_LEVEL);
 
 #define CAN_SRC_CLOCK_HZ 40000000U
 
+/* Message buffers of one controller, shared between TX and RX */
+#define CAN_BEE_MSG_BUF_NUM 16
+
 /*
  * The CAN HAL API differs across Bee SoC series:
  * - RTL87X2G: legacy single-instance API (no CAN_TypeDef* arg).
@@ -173,8 +176,6 @@ struct can_bee_data {
 	struct k_sem tx_int_sem;
 	struct k_work_delayable recovery_work;
 	CAN_InitTypeDef init_struct;
-	struct can_bee_mb_tx_data tx_mb_list[CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM];
-	struct can_bee_mb_rx_data rx_mb_list[CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM];
 	enum can_state state;
 };
 
@@ -182,6 +183,10 @@ struct can_bee_config {
 	const struct can_driver_config common;
 	const struct pinctrl_dev_config *pcfg;
 	CAN_TypeDef *can;
+	struct can_bee_mb_tx_data *tx_mb_list;
+	struct can_bee_mb_rx_data *rx_mb_list;
+	uint8_t tx_msg_buf_num;
+	uint8_t rx_msg_buf_num;
 	uint8_t rx_timestamp_prescaler;
 	uint16_t clkid;
 	void (*irq_config_func)(void);
@@ -210,8 +215,9 @@ static int can_bee_check_bus_on(CAN_TypeDef *can, uint32_t timeout)
 
 static void can_bee_tx_complete_with_status(const struct device *dev, int mb_list_idx, int status)
 {
+	const struct can_bee_config *cfg = dev->config;
 	struct can_bee_data *data = dev->data;
-	struct can_bee_mb_tx_data *mb = &data->tx_mb_list[mb_list_idx];
+	struct can_bee_mb_tx_data *mb = &cfg->tx_mb_list[mb_list_idx];
 	can_tx_callback_t callback;
 	void *user_data;
 
@@ -245,10 +251,9 @@ static void can_bee_tx_complete_with_status(const struct device *dev, int mb_lis
 static void can_bee_tx_abort_all(const struct device *dev, int status)
 {
 	const struct can_bee_config *cfg = dev->config;
-	struct can_bee_data *data = dev->data;
 
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
-		can_bee_disable_msg_buf(cfg->can, data->tx_mb_list[i].idx);
+	for (uint8_t i = 0; i < cfg->tx_msg_buf_num; i++) {
+		can_bee_disable_msg_buf(cfg->can, cfg->tx_mb_list[i].idx);
 		can_bee_tx_complete_with_status(dev, i, status);
 	}
 }
@@ -256,8 +261,7 @@ static void can_bee_tx_abort_all(const struct device *dev, int status)
 static void can_bee_rx_complete(const struct device *dev, int mb_list_idx)
 {
 	const struct can_bee_config *cfg = dev->config;
-	struct can_bee_data *data = dev->data;
-	struct can_bee_mb_rx_data *mb = &data->rx_mb_list[mb_list_idx];
+	struct can_bee_mb_rx_data *mb = &cfg->rx_mb_list[mb_list_idx];
 	CANMsgBufInfo_TypeDef mb_info;
 	__maybe_unused CAN_TypeDef *can = cfg->can;
 	struct can_frame frame = {0};
@@ -371,18 +375,17 @@ unlock:
 static void can_bee_apply_rx_filters_locked(const struct device *dev)
 {
 	const struct can_bee_config *cfg = dev->config;
-	struct can_bee_data *data = dev->data;
 	__maybe_unused CAN_TypeDef *can = cfg->can;
 
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM; i++) {
-		if (!data->rx_mb_list[i].is_busy) {
+	for (uint8_t i = 0; i < cfg->rx_msg_buf_num; i++) {
+		if (!cfg->rx_mb_list[i].is_busy) {
 			continue;
 		}
 
-		BEE_CAN_SET_MSG_BUF_RX_MODE(can, &data->rx_mb_list[i].rx_frame_type);
+		BEE_CAN_SET_MSG_BUF_RX_MODE(can, &cfg->rx_mb_list[i].rx_frame_type);
 		can_bee_wait_ram_state(can);
 
-		BEE_CAN_MB_RX_INT_CONFIG(can, data->rx_mb_list[i].rx_frame_type.msg_buf_id, ENABLE);
+		BEE_CAN_MB_RX_INT_CONFIG(can, cfg->rx_mb_list[i].rx_frame_type.msg_buf_id, ENABLE);
 	}
 }
 
@@ -467,14 +470,14 @@ static int can_bee_stop(const struct device *dev)
 	/* A handler already running sees the controller stopped and bails out */
 	(void)k_work_cancel_delayable(&data->recovery_work);
 
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM; i++) {
-		if (!data->rx_mb_list[i].is_busy) {
+	for (uint8_t i = 0; i < cfg->rx_msg_buf_num; i++) {
+		if (!cfg->rx_mb_list[i].is_busy) {
 			continue;
 		}
 
-		can_bee_disable_msg_buf(can, data->rx_mb_list[i].idx);
+		can_bee_disable_msg_buf(can, cfg->rx_mb_list[i].idx);
 
-		BEE_CAN_MB_RX_INT_CONFIG(can, data->rx_mb_list[i].idx, DISABLE);
+		BEE_CAN_MB_RX_INT_CONFIG(can, cfg->rx_mb_list[i].idx, DISABLE);
 	}
 
 	can_bee_tx_abort_all(dev, -ENETDOWN);
@@ -659,21 +662,21 @@ unlock:
 
 static int can_bee_request_message_buffer_locked(const struct device *dev, bool is_tx)
 {
-	struct can_bee_data *data = dev->data;
+	const struct can_bee_config *cfg = dev->config;
 	uint8_t mb_num;
 	uint8_t i;
 
 	if (is_tx) {
-		mb_num = CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM;
+		mb_num = cfg->tx_msg_buf_num;
 		for (i = 0; i < mb_num; i++) {
-			if (!data->tx_mb_list[i].is_busy) {
+			if (!cfg->tx_mb_list[i].is_busy) {
 				return i;
 			}
 		}
 	} else {
-		mb_num = CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM;
+		mb_num = cfg->rx_msg_buf_num;
 		for (i = 0; i < mb_num; i++) {
-			if (!data->rx_mb_list[i].is_busy) {
+			if (!cfg->rx_mb_list[i].is_busy) {
 				return i;
 			}
 		}
@@ -724,10 +727,10 @@ static int can_bee_tx_write(const struct device *dev, uint8_t msg_buf_id,
  * RTL87X2G: a buffer RAM access near the end of a transmission can leave the
  * TX request set and resend the frame, so only one TX buffer is in hardware.
  */
-static bool can_bee_tx_in_progress(struct can_bee_data *data)
+static bool can_bee_tx_in_progress(const struct can_bee_config *cfg)
 {
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
-		if (data->tx_mb_list[i].is_busy && !data->tx_mb_list[i].is_pending) {
+	for (uint8_t i = 0; i < cfg->tx_msg_buf_num; i++) {
+		if (cfg->tx_mb_list[i].is_busy && !cfg->tx_mb_list[i].is_pending) {
 			return true;
 		}
 	}
@@ -738,15 +741,15 @@ static bool can_bee_tx_in_progress(struct can_bee_data *data)
 /* Called from the ISR */
 static void can_bee_tx_write_next(const struct device *dev)
 {
-	struct can_bee_data *data = dev->data;
+	const struct can_bee_config *cfg = dev->config;
 
-	if (can_bee_tx_in_progress(data)) {
+	if (can_bee_tx_in_progress(cfg)) {
 		return;
 	}
 
 	/* Lowest buffer first */
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
-		struct can_bee_mb_tx_data *mb = &data->tx_mb_list[i];
+	for (uint8_t i = 0; i < cfg->tx_msg_buf_num; i++) {
+		struct can_bee_mb_tx_data *mb = &cfg->tx_mb_list[i];
 
 		if (!mb->is_pending) {
 			continue;
@@ -817,7 +820,7 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 		goto fail;
 	}
 
-	mb = &data->tx_mb_list[mb_list_idx];
+	mb = &cfg->tx_mb_list[mb_list_idx];
 
 	/*
 	 * The bus-off ISR releases every TX buffer, so check for bus-off and
@@ -836,7 +839,7 @@ static int can_bee_send(const struct device *dev, const struct can_frame *frame,
 
 #if defined(CONFIG_SOC_SERIES_RTL87X2G)
 	/* Written later by the ISR */
-	queued = can_bee_tx_in_progress(data);
+	queued = can_bee_tx_in_progress(cfg);
 	mb->is_pending = queued;
 	if (queued) {
 		mb->frame = *frame;
@@ -913,7 +916,7 @@ static int can_bee_add_rx_filter(const struct device *dev, can_rx_callback_t cal
 		goto unlock;
 	}
 
-	rx_frame_type.msg_buf_id = data->rx_mb_list[mb_list_idx].idx;
+	rx_frame_type.msg_buf_id = cfg->rx_mb_list[mb_list_idx].idx;
 /*
  * The CAN RX filter mask polarity differs between SoCs:
  * - RTL87X2J: mask bit = 1 means "match", 0 means "don't care".
@@ -969,10 +972,10 @@ static int can_bee_add_rx_filter(const struct device *dev, can_rx_callback_t cal
 		BEE_CAN_MB_RX_INT_CONFIG(can, rx_frame_type.msg_buf_id, ENABLE);
 	}
 
-	data->rx_mb_list[mb_list_idx].rx_frame_type = rx_frame_type;
-	data->rx_mb_list[mb_list_idx].rx_callback = callback;
-	data->rx_mb_list[mb_list_idx].user_data = user_data;
-	data->rx_mb_list[mb_list_idx].is_busy = true;
+	cfg->rx_mb_list[mb_list_idx].rx_frame_type = rx_frame_type;
+	cfg->rx_mb_list[mb_list_idx].rx_callback = callback;
+	cfg->rx_mb_list[mb_list_idx].user_data = user_data;
+	cfg->rx_mb_list[mb_list_idx].is_busy = true;
 
 unlock:
 	k_mutex_unlock(&data->inst_mutex);
@@ -987,33 +990,33 @@ static void can_bee_remove_rx_filter(const struct device *dev, int mb_list_idx)
 	__maybe_unused CAN_TypeDef *can = cfg->can;
 	unsigned int key;
 
-	if (mb_list_idx < 0 || mb_list_idx >= CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM) {
+	if (mb_list_idx < 0 || mb_list_idx >= cfg->rx_msg_buf_num) {
 		return;
 	}
 
 	k_mutex_lock(&data->inst_mutex, K_FOREVER);
 
-	if (!data->rx_mb_list[mb_list_idx].is_busy) {
+	if (!cfg->rx_mb_list[mb_list_idx].is_busy) {
 		goto unlock;
 	}
 
 	/* Release it before disabling so the RX ISR skips it */
 	key = irq_lock();
-	data->rx_mb_list[mb_list_idx].rx_callback = NULL;
-	data->rx_mb_list[mb_list_idx].user_data = NULL;
-	data->rx_mb_list[mb_list_idx].is_busy = false;
+	cfg->rx_mb_list[mb_list_idx].rx_callback = NULL;
+	cfg->rx_mb_list[mb_list_idx].user_data = NULL;
+	cfg->rx_mb_list[mb_list_idx].is_busy = false;
 	irq_unlock(key);
 
 	if (data->common.started) {
 		key = irq_lock();
-		can_bee_disable_msg_buf(can, data->rx_mb_list[mb_list_idx].idx);
+		can_bee_disable_msg_buf(can, cfg->rx_mb_list[mb_list_idx].idx);
 		irq_unlock(key);
 
-		BEE_CAN_MB_RX_INT_CONFIG(can, data->rx_mb_list[mb_list_idx].idx, DISABLE);
+		BEE_CAN_MB_RX_INT_CONFIG(can, cfg->rx_mb_list[mb_list_idx].idx, DISABLE);
 	}
 
-	memset(&data->rx_mb_list[mb_list_idx].rx_frame_type, 0,
-	       sizeof(data->rx_mb_list[mb_list_idx].rx_frame_type));
+	memset(&cfg->rx_mb_list[mb_list_idx].rx_frame_type, 0,
+	       sizeof(cfg->rx_mb_list[mb_list_idx].rx_frame_type));
 
 unlock:
 	k_mutex_unlock(&data->inst_mutex);
@@ -1041,10 +1044,11 @@ static int can_bee_get_core_clock(const struct device *dev, uint32_t *rate)
 
 static int can_bee_get_max_filters(const struct device *dev, bool ide)
 {
-	ARG_UNUSED(dev);
+	const struct can_bee_config *cfg = dev->config;
+
 	ARG_UNUSED(ide);
 
-	return CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM;
+	return cfg->rx_msg_buf_num;
 }
 
 #ifdef CONFIG_CAN_STATS
@@ -1120,13 +1124,12 @@ static inline void can_bee_handle_tx_error(const struct device *dev)
 	if (BEE_CAN_GET_ERR_STATUS(can, CAN_ERROR_TX)) {
 		BEE_CAN_CLEAR_ERR_STATUS(can, CAN_ERROR_TX);
 
-		for (uint8_t mb_list_idx = 0; mb_list_idx < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM;
-		     mb_list_idx++) {
-			if (!BEE_CAN_GET_MB_TX_ERR_FLAG(can, data->tx_mb_list[mb_list_idx].idx)) {
+		for (uint8_t mb_list_idx = 0; mb_list_idx < cfg->tx_msg_buf_num; mb_list_idx++) {
+			if (!BEE_CAN_GET_MB_TX_ERR_FLAG(can, cfg->tx_mb_list[mb_list_idx].idx)) {
 				continue;
 			}
 
-			BEE_CAN_CLEAR_MB_TX_ERR_FLAG(can, data->tx_mb_list[mb_list_idx].idx);
+			BEE_CAN_CLEAR_MB_TX_ERR_FLAG(can, cfg->tx_mb_list[mb_list_idx].idx);
 
 			/*
 			 * With automatic retransmission the controller keeps resending
@@ -1134,9 +1137,9 @@ static inline void can_bee_handle_tx_error(const struct device *dev)
 			 * one-shot mode ends the transmission here.
 			 */
 			if ((data->common.mode & CAN_MODE_ONE_SHOT) != 0U) {
-				data->tx_mb_list[mb_list_idx].status = -EIO;
+				cfg->tx_mb_list[mb_list_idx].status = -EIO;
 				can_bee_tx_complete_with_status(
-					dev, mb_list_idx, data->tx_mb_list[mb_list_idx].status);
+					dev, mb_list_idx, cfg->tx_mb_list[mb_list_idx].status);
 			}
 		}
 	}
@@ -1163,16 +1166,14 @@ static inline void can_bee_handle_error(const struct device *dev)
 static inline void can_bee_handle_rx(const struct device *dev)
 {
 	const struct can_bee_config *cfg = dev->config;
-	struct can_bee_data *data = dev->data;
 	__maybe_unused CAN_TypeDef *can = cfg->can;
 
 	BEE_CAN_CLEAR_INT_PENDING_BIT(can, CAN_RX_INT_FLAG);
 
-	for (uint8_t mb_list_idx = 0; mb_list_idx < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM;
-	     mb_list_idx++) {
+	for (uint8_t mb_list_idx = 0; mb_list_idx < cfg->rx_msg_buf_num; mb_list_idx++) {
 		/* RX done can be missed, check the valid flag */
-		if (BEE_CAN_GET_MB_RX_VALID_FLAG(can, data->rx_mb_list[mb_list_idx].idx) == SET) {
-			BEE_CAN_CLEAR_MB_RX_DONE_FLAG(can, data->rx_mb_list[mb_list_idx].idx);
+		if (BEE_CAN_GET_MB_RX_VALID_FLAG(can, cfg->rx_mb_list[mb_list_idx].idx) == SET) {
+			BEE_CAN_CLEAR_MB_RX_DONE_FLAG(can, cfg->rx_mb_list[mb_list_idx].idx);
 			can_bee_rx_complete(dev, mb_list_idx);
 		}
 	}
@@ -1195,25 +1196,23 @@ static bool can_bee_tx_finished(CAN_TypeDef *can, const struct can_bee_mb_tx_dat
 static inline void can_bee_handle_tx(const struct device *dev)
 {
 	const struct can_bee_config *cfg = dev->config;
-	struct can_bee_data *data = dev->data;
 	__maybe_unused CAN_TypeDef *can = cfg->can;
 
 	BEE_CAN_CLEAR_INT_PENDING_BIT(can, CAN_TX_INT_FLAG);
 
-	for (uint8_t mb_list_idx = 0; mb_list_idx < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM;
-	     mb_list_idx++) {
+	for (uint8_t mb_list_idx = 0; mb_list_idx < cfg->tx_msg_buf_num; mb_list_idx++) {
 		/* TX done can be missed, check the buffer status too */
-		if (BEE_CAN_GET_MB_TX_DONE_FLAG(can, data->tx_mb_list[mb_list_idx].idx) ||
-		    can_bee_tx_finished(can, &data->tx_mb_list[mb_list_idx])) {
-			BEE_CAN_CLEAR_MB_TX_DONE_FLAG(can, data->tx_mb_list[mb_list_idx].idx);
+		if (BEE_CAN_GET_MB_TX_DONE_FLAG(can, cfg->tx_mb_list[mb_list_idx].idx) ||
+		    can_bee_tx_finished(can, &cfg->tx_mb_list[mb_list_idx])) {
+			BEE_CAN_CLEAR_MB_TX_DONE_FLAG(can, cfg->tx_mb_list[mb_list_idx].idx);
 #if defined(CONFIG_SOC_SERIES_RTL87X2G)
 			/* Release a TX request left set */
-			if (CAN_GetMBnStatusTxReqFlag(data->tx_mb_list[mb_list_idx].idx) == SET) {
-				can_bee_disable_msg_buf(can, data->tx_mb_list[mb_list_idx].idx);
+			if (CAN_GetMBnStatusTxReqFlag(cfg->tx_mb_list[mb_list_idx].idx) == SET) {
+				can_bee_disable_msg_buf(can, cfg->tx_mb_list[mb_list_idx].idx);
 			}
 #endif
 			can_bee_tx_complete_with_status(dev, mb_list_idx,
-							data->tx_mb_list[mb_list_idx].status);
+							cfg->tx_mb_list[mb_list_idx].status);
 		}
 	}
 }
@@ -1307,16 +1306,15 @@ static int can_bee_init(const struct device *dev)
 
 	data->dev = dev;
 	k_mutex_init(&data->inst_mutex);
-	k_sem_init(&data->tx_int_sem, CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM,
-		   CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM);
+	k_sem_init(&data->tx_int_sem, cfg->tx_msg_buf_num, cfg->tx_msg_buf_num);
 	k_work_init_delayable(&data->recovery_work, can_bee_recovery_handler);
 
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM; i++) {
-		data->tx_mb_list[i].idx = i;
+	for (uint8_t i = 0; i < cfg->tx_msg_buf_num; i++) {
+		cfg->tx_mb_list[i].idx = i;
 	}
 
-	for (uint8_t i = 0; i < CONFIG_CAN_REALTEK_BEE_RX_MSG_BUF_NUM; i++) {
-		data->rx_mb_list[i].idx = i + CONFIG_CAN_REALTEK_BEE_TX_MSG_BUF_NUM;
+	for (uint8_t i = 0; i < cfg->rx_msg_buf_num; i++) {
+		cfg->rx_mb_list[i].idx = i + cfg->tx_msg_buf_num;
 	}
 
 	data->common.mode = CAN_MODE_NORMAL;
@@ -1413,12 +1411,27 @@ static DEVICE_API(can, can_bee_driver_api) = {
 		irq_enable(DT_INST_IRQN(index));                                                   \
 	}
 
+#define CAN_BEE_MSG_BUF_INST(index)                                                                \
+	BUILD_ASSERT(DT_INST_PROP(index, tx_msg_buf_num) >= 1,                                     \
+		     "tx-msg-buf-num must be at least 1");                                         \
+	BUILD_ASSERT(DT_INST_PROP(index, tx_msg_buf_num) + DT_INST_PROP(index, rx_msg_buf_num) <=  \
+			     CAN_BEE_MSG_BUF_NUM,                                                  \
+		     "tx-msg-buf-num + rx-msg-buf-num must not exceed 16");                        \
+	static struct can_bee_mb_tx_data                                                           \
+		can_bee_tx_mb_list_##index[DT_INST_PROP(index, tx_msg_buf_num)];                   \
+	static struct can_bee_mb_rx_data                                                           \
+		can_bee_rx_mb_list_##index[DT_INST_PROP(index, rx_msg_buf_num)];
+
 #define CAN_BEE_CONFIG_INST(index)                                                                 \
 	IF_ENABLED(DT_INST_PINCTRL_HAS_IDX(index, 0), (PINCTRL_DT_INST_DEFINE(index);))            \
 	static const struct can_bee_config can_bee_cfg_##index = {                                 \
 		.common = CAN_DT_DRIVER_CONFIG_INST_GET(                                           \
 			index, 0, DT_INST_CAN_TRANSCEIVER_MAX_BITRATE(index, 1000000)),            \
 		.can = (CAN_TypeDef *)DT_INST_REG_ADDR(index),                                     \
+		.tx_mb_list = can_bee_tx_mb_list_##index,                                          \
+		.rx_mb_list = can_bee_rx_mb_list_##index,                                          \
+		.tx_msg_buf_num = DT_INST_PROP(index, tx_msg_buf_num),                             \
+		.rx_msg_buf_num = DT_INST_PROP(index, rx_msg_buf_num),                             \
 		.clkid = DT_INST_CLOCKS_CELL(index, id),                                           \
 		.pcfg = COND_CODE_1(DT_INST_PINCTRL_HAS_IDX(index, 0),                             \
 				    (PINCTRL_DT_INST_DEV_CONFIG_GET(index)), (NULL)),              \
@@ -1435,6 +1448,7 @@ static DEVICE_API(can, can_bee_driver_api) = {
 
 #define BEE_CAN_DEFINE_INSTANCE(index)                                                             \
 	CAN_BEE_IRQ_INST(index)                                                                    \
+	CAN_BEE_MSG_BUF_INST(index)                                                                \
 	CAN_BEE_CONFIG_INST(index)                                                                 \
 	CAN_BEE_DATA_INST(index)                                                                   \
 	CAN_BEE_DEFINE_INST(index)
