@@ -24,6 +24,15 @@
  */
 uint32_t bee_grtc_timer_get_compare(void);
 
+#ifdef CONFIG_SOC_RTL87X2J_BT_PM_BRIDGE
+/**
+ * @brief Take over the lowerstack's Realtek PM check registrations.
+ *
+ * Must run after the platform init and before low_stack_init().
+ */
+void rtl87x2j_bt_pm_bridge_init(void);
+#endif
+
 #endif  /* !_ASMLANGUAGE */
 
 #endif  /* ZEPHYR_SOC_ARM_REALTEK_RTL87X2J_SOC_H */
