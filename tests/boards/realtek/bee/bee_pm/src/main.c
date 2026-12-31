@@ -23,7 +23,9 @@ uint64_t last_cycle;
 extern int exit_num;
 static int last_exit_num;
 
-static const uint32_t period_list_us[] = {20000, 10000, 9000, 8000, 7000, 6000, 5000, 3000, 2500};
+/* The short periods straddle the threshold of the power state, see below */
+static const uint32_t period_list_us[] = {20000, 10000, 9000, 8000, 7000, 6000, 5250, 5000,
+					  4500,  4000,  3500, 3250, 3000, 2750, 2500};
 #define PERIOD_CNT (ARRAY_SIZE(period_list_us))
 
 #define EXPIRE_PER_PERIOD 10
@@ -208,8 +210,10 @@ ZTEST(bee_pm, test_timer)
 	/*
 	 * Pass criteria 2: DLPS entry count matches expectation.
 	 *
-	 * DLPS is only entered when the next timer wake-up is far enough away:
-	 *   period_us >= DLPS_THRESHOLD_US (min_residency + exit_latency)
+	 * DLPS is only entered when the next timer wake-up is far enough away.
+	 * The kernel adds one tick to a relative timeout started from a thread,
+	 * so the idle time the PM policy sees is one tick longer than the period:
+	 *   ticks(period_us) + 1 >= ticks(min_residency + exit_latency)
 	 *
 	 * When the period is long enough every expiration should be preceded by
 	 * one DLPS entry, so expected_dlps == EXPIRE_PER_PERIOD.
@@ -219,13 +223,121 @@ ZTEST(bee_pm, test_timer)
 		 DLPS_MIN_RESIDENCY_US, DLPS_EXIT_LATENCY_US);
 
 	for (uint16_t i = 0; i < PERIOD_CNT; i++) {
-		int expected_dlps =
-			(period_list_us[i] >= DLPS_THRESHOLD_US) ? EXPIRE_PER_PERIOD : 0;
+		uint32_t idle_ticks = k_us_to_ticks_ceil32(period_list_us[i]) + 1U;
+		int expected_dlps = (idle_ticks >= k_us_to_ticks_ceil32(DLPS_THRESHOLD_US))
+					    ? EXPIRE_PER_PERIOD
+					    : 0;
 
 		zassert_equal(entered_dlps_times[i], expected_dlps,
 			      "Timer period %u us: DLPS entry count %d, expected %d",
 			      period_list_us[i], entered_dlps_times[i], expected_dlps);
 	}
+}
+
+#define RANDOM_ITERATIONS   1000
+#define RANDOM_MIN_TICKS    4   /* 1 ms */
+#define RANDOM_MAX_TICKS    80  /* 20 ms */
+#define RANDOM_MAX_START_US 500 /* two ticks, to start the timer anywhere in a tick */
+#define CYC_PER_TICK        (CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC / CONFIG_SYS_CLOCK_TICKS_PER_SEC)
+/*
+ * How much the latency of the timer interrupt may vary, in cycles of 31 us. A
+ * CPU that is not back from the low power state in time shows up here.
+ */
+#define LATENCY_SPREAD_MAX  4
+
+static struct k_timer random_timer;
+static uint64_t random_expiry_cycle;
+
+static void random_timer_fn(struct k_timer *t)
+{
+	random_expiry_cycle = k_cycle_get_64();
+	k_sem_give(&periodic_sem);
+}
+
+/* A fixed seed, so that a failing run can be repeated */
+static uint32_t next_random(void)
+{
+	static uint32_t state = 0x2a5f1c97U;
+
+	state ^= state << 13;
+	state ^= state >> 17;
+	state ^= state << 5;
+
+	return state;
+}
+
+static uint32_t low_power_entry_count(void)
+{
+	return AON_REG_READ_BITFIELD(AON_REG_PCK600_AON_REG5X, VPON_LEAVE_FUNC_RET_MODE_CNT_VALUE);
+}
+
+ZTEST(bee_pm, test_random_period)
+{
+	const uint32_t threshold_ticks = k_us_to_ticks_ceil32(DLPS_THRESHOLD_US);
+	int64_t late_min = INT64_MAX;
+	int64_t late_max = INT64_MIN;
+	uint32_t slept = 0;
+	uint32_t expected_to_sleep = 0;
+	uint32_t wrong_state = 0;
+
+	k_timer_init(&random_timer, random_timer_fn, NULL);
+
+	/* Refresh the tick bookkeeping of the timer driver, as in test_timer */
+	k_timer_start(&random_timer, K_TICKS(RANDOM_MAX_TICKS), K_NO_WAIT);
+	k_sem_take(&periodic_sem, K_FOREVER);
+
+	for (int i = 0; i < RANDOM_ITERATIONS; i++) {
+		uint32_t ticks = RANDOM_MIN_TICKS +
+				 next_random() % (RANDOM_MAX_TICKS - RANDOM_MIN_TICKS + 1);
+		/* The kernel adds one tick to a timeout started from a thread */
+		uint32_t idle_ticks = ticks + 1U;
+
+		k_busy_wait(next_random() % RANDOM_MAX_START_US);
+
+		uint32_t count = low_power_entry_count();
+		uint64_t start = k_cycle_get_64();
+
+		k_timer_start(&random_timer, K_TICKS(ticks), K_NO_WAIT);
+
+		uint64_t expiry_tick = k_timer_expires_ticks(&random_timer);
+
+		k_sem_take(&periodic_sem, K_FOREVER);
+		count = (low_power_entry_count() - count) &
+			(AON_REG_PCK600_AON_REG5X_VPON_LEAVE_FUNC_RET_MODE_CNT_VALUE_Msk >>
+			 AON_REG_PCK600_AON_REG5X_VPON_LEAVE_FUNC_RET_MODE_CNT_VALUE_Pos);
+
+		zassert_true(random_expiry_cycle - start >= (uint64_t)ticks * CYC_PER_TICK,
+			     "iteration %d: %u ticks expired early", i, ticks);
+
+		/* A constant offset plus the latency of the timer interrupt */
+		int64_t late = (int64_t)(random_expiry_cycle - expiry_tick * CYC_PER_TICK);
+
+		late_min = MIN(late_min, late);
+		late_max = MAX(late_max, late);
+
+		slept += (count != 0U) ? 1U : 0U;
+
+		/* At the threshold itself a tick edge before idle decides, skip it */
+		if (idle_ticks != threshold_ticks) {
+			bool expected = idle_ticks > threshold_ticks;
+
+			expected_to_sleep += expected ? 1U : 0U;
+			if (expected != (count != 0U)) {
+				wrong_state++;
+				TC_PRINT("iteration %d: %u ticks, low power entries %u\n", i, ticks,
+					 count);
+			}
+		}
+	}
+
+	TC_PRINT("%d random periods: %u slept in low power (%u expected above the threshold), "
+		 "latency spread %lld cycles\n",
+		 RANDOM_ITERATIONS, slept, expected_to_sleep, late_max - late_min);
+
+	zassert_equal(wrong_state, 0, "%u periods entered or skipped low power wrongly",
+		      wrong_state);
+	zassert_true(late_max - late_min <= LATENCY_SPREAD_MAX,
+		     "timer latency varies by %lld cycles", late_max - late_min);
 }
 
 void teardown_fn(void *data)

@@ -1,0 +1,37 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "Bee PM timer sample"
+
+config APP_TIMER_PERIOD_MS
+	int "Timer period in milliseconds"
+	default 1000
+
+config APP_PRINT_EACH_TICK
+	bool "Print a line on every timer expiry"
+	help
+	  Wakes the console UART on every expiry, which dominates the
+	  average power. Leave it off when measuring.
+
+config APP_PM_MARKS
+	bool "Pulse GPIOs on resume and on timer expiry"
+	depends on GPIO
+	select PM_DEBUG_WFI_RETURN_HOOK
+	help
+	  Pulses P0_2 as soon as the CPU is out of WFI, P0_0 each time the CPU is running again after a low power
+	  state and P0_1 in the timer callback. Capture them with a logic
+	  analyzer to see how far ahead of the event the CPU is resumed. Other
+	  wakeups also pulse P0_2 and P0_0, so pair each P0_1 pulse with the
+	  last pulses before it. The GPIO activity adds to the current, so leave it
+	  off when measuring the average.
+
+config APP_PM_MARK_WIDTH_US
+	int "Width of a mark pulse in microseconds"
+	default 50
+	depends on APP_PM_MARKS
+	help
+	  Keep it a few times the sample period of the logic analyzer, which is
+	  10 us for the PPK2 at 100 kHz. The CPU is busy for this long on the
+	  resume path and in the timer callback, so it also delays them.
+
+source "Kconfig.zephyr"

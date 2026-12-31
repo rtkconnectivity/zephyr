@@ -1,0 +1,12 @@
+sample:
+  name: Realtek Bee average power with a periodic timer
+  description: Idle system woken by a periodic timer, for measuring average power
+common:
+  tags: pm
+tests:
+  sample.boards.realtek.bee.pm_timer:
+    build_only: true
+    platform_allow:
+      - rtl87x2j_evb/rtl8762jth
+    integration_platforms:
+      - rtl87x2j_evb/rtl8762jth

@@ -56,6 +56,12 @@ config PM_DEVICE
 config PM_DEVICE_RUNTIME
 	default y
 
+# The exit latency must never round to 0 ticks: the system timer is then not
+# programmed with the next PM policy event, only with the next kernel timeout.
+choice PM_PREWAKEUP_CONV_MODE
+	default PM_PREWAKEUP_CONV_MODE_CEIL
+endchoice
+
 endif # PM
 
 endif # SOC_SERIES_RTL87X2J

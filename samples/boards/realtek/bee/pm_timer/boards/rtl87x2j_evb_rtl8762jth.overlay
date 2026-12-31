@@ -1,0 +1,51 @@
+/*
+ * Copyright (c) 2026, Realtek Semiconductor Corporation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/gpio/realtek-bee-gpio.h>
+
+/*
+ * Three pins that mark the wakeup path for a logic analyzer. P0_0, P0_1 and
+ * P0_2 are not used by the LEDs, the keys or the UART console of the
+ * evaluation board.
+ */
+/ {
+	pm_marks {
+		compatible = "gpio-leds";
+
+		/* Pulses when the CPU is running again after a low power state */
+		mark_resume: mark_resume {
+			gpios = <&gpioa 0 GPIO_ACTIVE_HIGH>;
+		};
+
+		/* Pulses in the timer callback, i.e. at the event time */
+		mark_event: mark_event {
+			gpios = <&gpioa 1 GPIO_ACTIVE_HIGH>;
+		};
+
+		/* Pulses as soon as the CPU is out of WFI, before the resume mark */
+		mark_wfi: mark_wfi {
+			gpios = <&gpioa 2 GPIO_ACTIVE_HIGH>;
+		};
+	};
+};
+
+/*
+ * The GPIO driver only knows the pads listed in the default pinctrl state of
+ * its controller, and only the first phandle of pinctrl-0 reaches it. A
+ * separate pinctrl group referenced next to gpioa_default is therefore not
+ * seen, and gpio_pin_configure() fails with -EINVAL for it. Extend the
+ * board's gpioa_default instead and keep its pins.
+ */
+&gpioa_default {
+	group1 {
+		psels = <BEE_PSEL_GPIOA_9_P1_1>,
+			<BEE_PSEL_GPIOA_13_P2_1>,
+			<BEE_PSEL_GPIOA_17_P2_5>,
+			<BEE_PSEL_GPIOA_0_P0_0>,
+			<BEE_PSEL_GPIOA_1_P0_1>,
+			<BEE_PSEL_GPIOA_2_P0_2>;
+	};
+};

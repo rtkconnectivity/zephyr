@@ -17,7 +17,19 @@ config SOC_SERIES_RTL87X2J
 	select USE_REALTEK_BEE_OS_INTERFACE
 	select REALTEK_GRTC_TIMER
 	select REALTEK_BEE_HAS_PCK600
-	select HAS_PM
+	# The schedule plan, which wakes the CPU, is not set up in MCUboot
+	select HAS_PM if !MCUBOOT
 	select HAS_POWEROFF
 	select SOC_RESET_HOOK
 	select REQUIRES_FULL_LIBC
+
+config SOC_RTL87X2J_BT_PM_BRIDGE
+	bool "Route lowerstack PM check callbacks to Zephyr PM"
+	depends on SOC_SERIES_RTL87X2J && BT && PM
+	default y
+	select PM_CUSTOM_TICKS_HOOK
+	help
+	  The lowerstack registers check callbacks with the Realtek power
+	  manager to veto deep sleep and to report when it next needs the CPU.
+	  Intercept those registrations and answer them from the Zephyr PM
+	  policy instead (see pm_policy_next_custom_ticks() in power.c).

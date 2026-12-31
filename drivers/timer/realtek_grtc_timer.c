@@ -73,6 +73,12 @@ static uint32_t gtc_overflow_cnt;
  */
 static uint64_t last_comp_set_count;
 
+/*
+ * Value of the last GRTC_SetCompValue() of the system timer. The register reads
+ * back the previous value until the new one has latched.
+ */
+static uint32_t last_comp_value;
+
 static inline uint64_t get_gtc_counter_unlocked(void)
 {
 	return ((uint64_t)gtc_overflow_cnt << 32) + (uint64_t)GTC_GetCounter();
@@ -176,13 +182,21 @@ void sys_clock_set_timeout(int32_t ticks, bool idle)
 		cyc += CYC_PER_TICK;
 	}
 
-	GRTC_SetCompValue(SYS_TIMER_GRTC_CHANNEL, cyc + last_count);
+	last_comp_value = (uint32_t)(cyc + last_count);
+	GRTC_SetCompValue(SYS_TIMER_GRTC_CHANNEL, last_comp_value);
 
 	last_comp_set_count = get_gtc_counter_unlocked();
 
 	irq_unlock(key);
 
 #endif /* CONFIG_TICKLESS_KERNEL */
+}
+
+uint32_t bee_grtc_timer_get_compare(void)
+{
+	/* The periodic tick reloads the comparator by itself, and has latched */
+	return IS_ENABLED(CONFIG_TICKLESS_KERNEL) ? last_comp_value
+						  : GRTC_GetCompValue(SYS_TIMER_GRTC_CHANNEL);
 }
 
 uint32_t sys_clock_elapsed(void)
@@ -235,7 +249,8 @@ int sys_clock_driver_init(void)
 
 #if (CONFIG_TICKLESS_KERNEL == 1)
 	GRTC_CompReloadCmd(SYS_TIMER_GRTC_CHANNEL, DISABLE);
-	GRTC_SetCompValue(SYS_TIMER_GRTC_CHANNEL, 0xFFFFFFFF);
+	last_comp_value = 0xFFFFFFFF;
+	GRTC_SetCompValue(SYS_TIMER_GRTC_CHANNEL, last_comp_value);
 #else
 	GRTC_SetCompReloadValue(SYS_TIMER_GRTC_CHANNEL, CYC_PER_TICK);
 	GRTC_SetCompValue(SYS_TIMER_GRTC_CHANNEL, last_count + CYC_PER_TICK);
