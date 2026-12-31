@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "Bluetooth peripheral sample"
+
+config SAMPLE_PM_MEASURE
+	bool "Power measurement setup"
+	help
+	  Advertise 18 bytes of data every 1 s, ask for a 1 s connection
+	  interval once connected, and send no periodic notifications, so that
+	  the current of the system with Bluetooth can be measured.
+
+source "Kconfig.zephyr"
