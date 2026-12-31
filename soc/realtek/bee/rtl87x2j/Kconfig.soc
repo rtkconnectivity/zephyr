@@ -32,3 +32,12 @@ config PM_DEBUG_SNAPSHOT_ACTIVE_IPS
 	  One line per IP, up to 24 lines every time, which can overflow the log
 	  buffer and drop the other messages. Turn it off to keep the snapshot to
 	  the counters.
+
+config PM_DEBUG_WFI_RETURN_HOOK
+	bool "RTL87x2J PM hook right after the CPU leaves WFI"
+	help
+	  Call rtl87x2j_pm_wfi_return_hook() in pm_state_set() as soon as the
+	  WFI of a low power state returns, for timing the wakeup with a logic
+	  analyzer. The hook runs with interrupts masked and with the FPU
+	  coprocessors still disabled, so it must be short and must not use
+	  floating point. A weak empty default is provided.

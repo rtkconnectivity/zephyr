@@ -91,6 +91,16 @@ static K_TIMER_DEFINE(pm_snapshot_timer, pm_snapshot_timer_handler, NULL);
 
 #endif /* CONFIG_PM_DEBUG_SNAPSHOT */
 
+#ifdef CONFIG_PM_DEBUG_WFI_RETURN_HOOK
+/*
+ * Called as soon as the CPU is out of WFI, before pm_state_exit_post_ops().
+ * Interrupts are masked and CPACR is still cleared: keep it short, no FPU.
+ */
+__weak void rtl87x2j_pm_wfi_return_hook(void)
+{
+}
+#endif
+
 static inline void pm_prepare_power_gating(void)
 {
 	SCB->CPACR &= ~(0xFU << 20);
@@ -103,6 +113,9 @@ static inline void pm_prepare_power_gating(void)
 	 * the low power state too.
 	 */
 	SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk;
+#ifdef CONFIG_PM_DEBUG_WFI_RETURN_HOOK
+	rtl87x2j_pm_wfi_return_hook();
+#endif
 }
 
 static inline void pm_power_on_sequence(void)
