@@ -29,6 +29,7 @@ LOG_MODULE_DECLARE(soc);
 #endif /* CONFIG_BT */
 
 #ifdef CONFIG_PM_DEBUG_SNAPSHOT
+#ifdef CONFIG_PM_DEBUG_SNAPSHOT_ACTIVE_IPS
 #include <pck600_snapshot.h>
 
 static const char *const pm_snapshot_ip_names[] = {
@@ -41,9 +42,11 @@ static const char *const pm_snapshot_ip_names[] = {
 	"CAL32K",     "CAL10M",     "BTMAC",      "BT_VEN",     "AUDIO",      "AACK",
 	"AES",        "SHA256",     "CPU",        "SPIC0",      "RNG",        "VDREG",
 };
+#endif /* CONFIG_PM_DEBUG_SNAPSHOT_ACTIVE_IPS */
 
 static uint32_t pm_wfi_count;
 
+#ifdef CONFIG_PM_DEBUG_SNAPSHOT_ACTIVE_IPS
 static void pm_snapshot_log_active_ips(void)
 {
 	int key = irq_lock();
@@ -62,6 +65,7 @@ static void pm_snapshot_log_active_ips(void)
 	pck600_snapshot_clear_all_device_status();
 	irq_unlock(key);
 }
+#endif /* CONFIG_PM_DEBUG_SNAPSHOT_ACTIVE_IPS */
 
 static void pm_snapshot_report_handler(struct k_work *work)
 {
@@ -71,7 +75,9 @@ static void pm_snapshot_report_handler(struct k_work *work)
 	LOG_INF("PM snapshot: wfi=%u  lp_enter=%u%s",
 		pm_wfi_count, lp_count, lp_overflow ? " (overflow)" : "");
 
+#ifdef CONFIG_PM_DEBUG_SNAPSHOT_ACTIVE_IPS
 	pm_snapshot_log_active_ips();
+#endif
 }
 
 static K_WORK_DEFINE(pm_snapshot_work, pm_snapshot_report_handler);
