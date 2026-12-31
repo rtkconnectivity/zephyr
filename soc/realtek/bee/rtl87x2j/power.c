@@ -8,6 +8,7 @@
 #include <zephyr/pm/pm.h>
 #include <zephyr/pm/policy.h>
 #include <zephyr/sys/time_units.h>
+#include <soc.h>
 
 #include <pck600.h>
 #include <bitops.h>
@@ -27,6 +28,73 @@ LOG_MODULE_DECLARE(soc);
 #define BT_POWER_DEEP_SLEEP  0
 #define BT_POWER_ACTIVE      1
 #endif /* CONFIG_BT */
+
+/*
+ * Wake the CPU with the schedule plan.
+ *
+ * The system timer comparator can wake the CPU by itself, but the CPU is only
+ * then asked to power up the clocks and power domains it depends on, which
+ * takes about 0.9 ms.
+ *
+ * The schedule plan (tree 0, the CM33) knows how long each component needs to
+ * power on, from the PCSM delays that schedule_plan_set_policy_cb() fills in,
+ * and starts each of them at the last moment so that all are ready at the
+ * active time. The CPU is then woken through the pending AON_IRQn, with
+ * interrupts still masked. This is how the Realtek power manager uses it, see
+ * portPM_SET_TIMEOUT() and portPM_CLEAR_WK_STATUS() there.
+ *
+ * The active time is the value the kernel has just written to the system timer
+ * comparator, in the same counter (GTC, 32 kHz). It is taken from the timer
+ * driver: right after the write the register still reads back the previous
+ * value, which may be either earlier or later than the new one.
+ * exit-latency-us then only has to cover the software resume path, tens of us,
+ * instead of the hardware wakeup.
+ *
+ * The functions come from the platform library, which has no public header
+ * here. They are function pointers, patchable like the rest of the ROM API.
+ */
+#define SCH_PLN_TREE_0        0 /* SCH_PLN_TREE_0: the tree of the CM33 */
+/* The check time has to precede the active time, so keep a gap */
+#define SCH_PLN_MIN_REMAINING 2U /* GTC ticks */
+
+extern void (*schedule_plan_set_act_time)(int tree, uint32_t check_time, uint32_t act_time);
+extern void (*schedule_plan_clear_act_time)(int tree);
+extern uint32_t (*schedule_plan_get_counter)(void);
+extern void (*wakeup_sys_on_sch_pln_intr_clear_pending)(void);
+
+static bool sch_pln_armed;
+
+static inline void sch_pln_arm(void)
+{
+	uint32_t now = schedule_plan_get_counter();
+	uint32_t wake = bee_grtc_timer_get_compare();
+	uint32_t remaining = wake - now;
+
+	/*
+	 * With no timeout the kernel programs the comparator a whole turn ahead: do
+	 * not hand that to the schedule plan, it would call it expired and wake the
+	 * CPU at once.
+	 */
+	if (remaining >= BIT(31) || remaining < SCH_PLN_MIN_REMAINING) {
+		return;
+	}
+
+	/* The check time has to be in the past, and before the active time */
+	schedule_plan_set_act_time(SCH_PLN_TREE_0, now - 1U, wake);
+	sch_pln_armed = true;
+}
+
+/* Same order as the Realtek power manager: end the schedule, then drop the wakeup */
+static inline void sch_pln_disarm(void)
+{
+	if (!sch_pln_armed) {
+		return;
+	}
+	sch_pln_armed = false;
+
+	schedule_plan_clear_act_time(SCH_PLN_TREE_0);
+	wakeup_sys_on_sch_pln_intr_clear_pending();
+}
 
 #ifdef CONFIG_PM_DEBUG_SNAPSHOT
 #ifdef CONFIG_PM_DEBUG_SNAPSHOT_ACTIVE_IPS
@@ -103,6 +171,7 @@ __weak void rtl87x2j_pm_wfi_return_hook(void)
 
 static inline void pm_prepare_power_gating(void)
 {
+	sch_pln_arm();
 	SCB->CPACR &= ~(0xFU << 20);
 	CoreDebug->DEMCR &= ~CoreDebug_DEMCR_TRCENA_Msk;
 	SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
@@ -116,6 +185,8 @@ static inline void pm_prepare_power_gating(void)
 #ifdef CONFIG_PM_DEBUG_WFI_RETURN_HOOK
 	rtl87x2j_pm_wfi_return_hook();
 #endif
+	/* Before interrupts are enabled again, or AON_IRQn would be taken */
+	sch_pln_disarm();
 }
 
 static inline void pm_power_on_sequence(void)

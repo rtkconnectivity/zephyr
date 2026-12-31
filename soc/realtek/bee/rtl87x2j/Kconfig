@@ -17,7 +17,8 @@ config SOC_SERIES_RTL87X2J
 	select USE_REALTEK_BEE_OS_INTERFACE
 	select REALTEK_GRTC_TIMER
 	select REALTEK_BEE_HAS_PCK600
-	select HAS_PM
+	# The schedule plan, which wakes the CPU, is not set up in MCUboot
+	select HAS_PM if !MCUBOOT
 	select HAS_POWEROFF
 	select SOC_RESET_HOOK
 	select REQUIRES_FULL_LIBC
