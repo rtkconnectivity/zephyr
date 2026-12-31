@@ -12,6 +12,7 @@
 
 #include <pck600.h>
 #include <bitops.h>
+#include <rtl_grtc.h>
 #ifdef CONFIG_BT
 #include <utils.h>
 #endif
@@ -56,6 +57,8 @@ LOG_MODULE_DECLARE(soc);
 #define SCH_PLN_TREE_0        0 /* SCH_PLN_TREE_0: the tree of the CM33 */
 /* The check time has to precede the active time, so keep a gap */
 #define SCH_PLN_MIN_REMAINING 2U /* GTC ticks */
+/* Time after which a comparator value written before the arm can be read back */
+#define SCH_PLN_LATCH_TIME    3U /* GTC ticks */
 
 extern void (*schedule_plan_set_act_time)(int tree, uint32_t check_time, uint32_t act_time);
 extern void (*schedule_plan_clear_act_time)(int tree);
@@ -63,6 +66,28 @@ extern uint32_t (*schedule_plan_get_counter)(void);
 extern void (*wakeup_sys_on_sch_pln_intr_clear_pending)(void);
 
 static bool sch_pln_armed;
+
+/*
+ * Statistics for the PM debug snapshot. Only kept when it is enabled, the
+ * compiler drops them otherwise.
+ */
+static uint32_t sch_pln_arm_count;
+static uint32_t sch_pln_skip_short_count; /* too close to the present */
+static uint32_t sch_pln_skip_past_count;  /* in the past, or a whole turn ahead */
+static uint32_t sch_pln_wake_count;       /* AON_IRQn was pending after WFI */
+
+/* Plans armed with a time other than the one the comparator ends up with */
+static uint32_t sch_pln_stale_count;
+static uint32_t sch_pln_arm_time;
+
+/* How late the CPU is running again compared with the time the plan was armed for */
+static uint32_t sch_pln_act_time;
+static uint32_t sch_pln_wake_now;
+static bool sch_pln_wake_pending;
+static uint32_t sch_pln_late_n;
+static int32_t sch_pln_late_min = INT32_MAX;
+static int32_t sch_pln_late_max = INT32_MIN;
+static int64_t sch_pln_late_sum;
 
 static inline void sch_pln_arm(void)
 {
@@ -75,13 +100,58 @@ static inline void sch_pln_arm(void)
 	 * not hand that to the schedule plan, it would call it expired and wake the
 	 * CPU at once.
 	 */
-	if (remaining >= BIT(31) || remaining < SCH_PLN_MIN_REMAINING) {
+	if (remaining >= BIT(31)) {
+		sch_pln_skip_past_count++;
+		return;
+	}
+	if (remaining < SCH_PLN_MIN_REMAINING) {
+		sch_pln_skip_short_count++;
 		return;
 	}
 
 	/* The check time has to be in the past, and before the active time */
 	schedule_plan_set_act_time(SCH_PLN_TREE_0, now - 1U, wake);
 	sch_pln_armed = true;
+
+	sch_pln_act_time = wake;
+	sch_pln_arm_time = now;
+	sch_pln_arm_count++;
+}
+
+/*
+ * First thing after WFI, before anything that takes time: when is the CPU
+ * running again, and has the schedule plan fired.
+ */
+static inline void sch_pln_note_wake(void)
+{
+	if (IS_ENABLED(CONFIG_PM_DEBUG_SNAPSHOT) && sch_pln_armed) {
+		sch_pln_wake_now = schedule_plan_get_counter();
+		sch_pln_wake_pending = NVIC_GetPendingIRQ(AON_IRQn) != 0;
+	}
+}
+
+static inline void sch_pln_update_stats(void)
+{
+	/* In GTC ticks of about 31 us: positive when the CPU is later than the active time */
+	int32_t late = (int32_t)(sch_pln_wake_now - sch_pln_act_time);
+
+	sch_pln_late_n++;
+	sch_pln_late_sum += late;
+	sch_pln_late_min = MIN(sch_pln_late_min, late);
+	sch_pln_late_max = MAX(sch_pln_late_max, late);
+
+	if (sch_pln_wake_pending) {
+		sch_pln_wake_count++;
+	}
+
+	/*
+	 * The register has latched by now, unless the sleep was very short, and
+	 * nothing has programmed it since: interrupts are still masked.
+	 */
+	if (sch_pln_wake_now - sch_pln_arm_time >= SCH_PLN_LATCH_TIME &&
+	    GRTC_GetCompValue(GRTC_COMP0) != sch_pln_act_time) {
+		sch_pln_stale_count++;
+	}
 }
 
 /* Same order as the Realtek power manager: end the schedule, then drop the wakeup */
@@ -91,6 +161,10 @@ static inline void sch_pln_disarm(void)
 		return;
 	}
 	sch_pln_armed = false;
+
+	if (IS_ENABLED(CONFIG_PM_DEBUG_SNAPSHOT)) {
+		sch_pln_update_stats();
+	}
 
 	schedule_plan_clear_act_time(SCH_PLN_TREE_0);
 	wakeup_sys_on_sch_pln_intr_clear_pending();
@@ -143,6 +217,18 @@ static void pm_snapshot_report_handler(struct k_work *work)
 	LOG_INF("PM snapshot: wfi=%u  lp_enter=%u%s",
 		pm_wfi_count, lp_count, lp_overflow ? " (overflow)" : "");
 
+	/* Before the list of active IPs, which can overflow the log buffer */
+	LOG_INF("SCH_PLN: armed=%u stale=%u skipped: short=%u past_or_none=%u; "
+		"AON_IRQn pending at WFI return=%u",
+		sch_pln_arm_count, sch_pln_stale_count, sch_pln_skip_short_count,
+		sch_pln_skip_past_count, sch_pln_wake_count);
+	if (sch_pln_late_n != 0U) {
+		LOG_INF("SCH_PLN: CPU running minus act time, GTC ticks (31 us): "
+			"min=%d avg=%d max=%d over %u wakeups",
+			sch_pln_late_min, (int32_t)(sch_pln_late_sum / (int64_t)sch_pln_late_n),
+			sch_pln_late_max, sch_pln_late_n);
+	}
+
 #ifdef CONFIG_PM_DEBUG_SNAPSHOT_ACTIVE_IPS
 	pm_snapshot_log_active_ips();
 #endif
@@ -182,6 +268,7 @@ static inline void pm_prepare_power_gating(void)
 	 * the low power state too.
 	 */
 	SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk;
+	sch_pln_note_wake();
 #ifdef CONFIG_PM_DEBUG_WFI_RETURN_HOOK
 	rtl87x2j_pm_wfi_return_hook();
 #endif
