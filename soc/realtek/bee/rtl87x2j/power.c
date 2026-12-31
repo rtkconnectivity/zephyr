@@ -91,6 +91,12 @@ static inline void pm_prepare_power_gating(void)
 	CoreDebug->DEMCR &= ~CoreDebug_DEMCR_TRCENA_Msk;
 	SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
 	__WFI();
+	/*
+	 * SLEEPDEEP is meant for this WFI only, so clear it right away:
+	 * arch_cpu_idle() leaves SCR alone and its WFI would otherwise request
+	 * the low power state too.
+	 */
+	SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk;
 }
 
 static inline void pm_power_on_sequence(void)
